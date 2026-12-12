@@ -59,6 +59,7 @@ import type {
   SystemdServiceRow,
   SystemLogSource,
 } from '../domain/types';
+import { WINDOWS_LOGS_DENIED, WINDOWS_SERVICES_DENIED } from '../domain/windowsCommands';
 import type { MonitorHostBridge } from './hostBridge';
 
 const MAX_CONCURRENT_EXECS = 12;
@@ -67,6 +68,8 @@ const HISTORY_MAX_POINTS = 1200;
 const GPU_CADENCE_MS = 15_000;
 const LINUX_DISK_CADENCE_MS = 15_000;
 const MIN_PROBE_INTERVAL_SEC = 5;
+export const WINDOWS_MIN_POLL_INTERVAL_SEC = 10;
+const WINDOWS_STATS_TIMEOUT_MS = 20_000;
 const IMMEDIATE_ALERT_METRICS = new Set<AlertMetric>(['offline']);
 const POLL_ALERT_METRICS = new Set<AlertMetric>([
   'cpu',
@@ -85,6 +88,21 @@ const SERVICE_ALERT_METRICS = new Set<AlertMetric>(['failedServices', 'container
 export function isProbeProtocol(protocol?: string | null): protocol is 'rdp' | 'vnc' {
   const p = String(protocol || '').toLowerCase();
   return p === 'rdp' || p === 'vnc';
+}
+
+function hasWindowsHint(host: MonitorHostRef): boolean {
+  return host.os?.toLowerCase().includes('windows') ?? false;
+}
+
+export function getHostStatsIntervalSeconds(
+  host: MonitorHostRef,
+  state: HostRuntimeState | undefined,
+  intervalSec: number,
+): number {
+  if (!isProbeProtocol(host.protocol) && (hasWindowsHint(host) || state?.stats?.osFamily === 'windows')) {
+    return Math.max(intervalSec, WINDOWS_MIN_POLL_INTERVAL_SEC);
+  }
+  return intervalSec;
 }
 
 interface HostInternal {
@@ -112,6 +130,13 @@ export interface MonitorEngineSnapshot {
   hosts: Record<string, HostRuntimeState>;
   alerts: AlertEvent[];
   thresholds: AlertThresholds;
+}
+
+export class WindowsAdminRequiredError extends Error {
+  constructor() {
+    super('Requires an administrator account on this Windows host');
+    this.name = 'WindowsAdminRequiredError';
+  }
 }
 
 export class MonitorEngine {
@@ -337,11 +362,10 @@ export class MonitorEngine {
 
   #getOsFamily(host: MonitorHostRef): MonitorOsFamily {
     const entry = this.#entries.get(host.hostId);
-    if (entry?.useWindowsFallback) return 'windows';
+    if (entry?.useWindowsFallback || hasWindowsHint(host)) return 'windows';
     const fam = entry?.state.stats?.osFamily;
     if (fam && fam !== 'unknown') return fam;
     const osHint = String(host.os || '').toLowerCase();
-    if (osHint.includes('windows')) return 'windows';
     if (osHint.includes('mac') || osHint.includes('darwin')) return 'macos';
     if (osHint.includes('freebsd')) return 'freebsd';
     return 'linux';
@@ -411,8 +435,9 @@ export class MonitorEngine {
 
     const startedAt = this.#now();
     try {
-      const cmd = entry.useWindowsFallback ? buildWindowsStatsCommand() : buildPrimaryStatsCommand();
-      const primary = await this.#execBounded(entry.host, cmd, 10_000, 256 * 1024);
+      const windows = entry.useWindowsFallback || hasWindowsHint(entry.host);
+      const cmd = windows ? buildWindowsStatsCommand() : buildPrimaryStatsCommand();
+      const primary = await this.#execBounded(entry.host, cmd, windows ? WINDOWS_STATS_TIMEOUT_MS : 10_000);
       if (this.#disposed || !this.#entries.has(entry.host.hostId)) return;
 
       // Capture primary timestamp BEFORE any secondary disk/GPU probes to prevent rate clock skew.
@@ -421,20 +446,29 @@ export class MonitorEngine {
         now: primaryNow,
         latencyMs: primary.latencyMs,
         responseLatencyMs: primary.responseLatencyMs,
-        linuxDiskStdout: entry.cachedLinuxDiskStdout,
+        linuxDiskStdout: windows ? undefined : entry.cachedLinuxDiskStdout,
       });
 
+      if (!windows && /\bnot recognized\b|CommandNotFoundException/i.test(primary.stdout)) {
+        // Shell errors can echo parts of the POSIX command, including telemetry field names.
+        parsed = { ok: false, error: 'Unable to parse server stats (unsupported OS or shell)' };
+      }
+
       // Fallback to Windows OpenSSH PowerShell probe if uname failed or reported non-POSIX Windows
-      if (!parsed.ok && !entry.useWindowsFallback && (parsed.unsupported || /not supported|Unable to parse/i.test(parsed.error))) {
+      const unknownOsHint = /^(?:unknown)?$/i.test(entry.host.os?.trim() ?? '');
+      if (!windows && !parsed.ok && (
+        parsed.unsupported || /Unable to parse/i.test(parsed.error) || (unknownOsHint && !primary.stdout.trim())
+      )) {
         try {
-          const winRes = await this.#execBounded(entry.host, buildWindowsStatsCommand(), 10_000, 128 * 1024);
+          const winRes = await this.#execBounded(entry.host, buildWindowsStatsCommand(), WINDOWS_STATS_TIMEOUT_MS, 128 * 1024);
+          if (this.#disposed || !this.#entries.has(entry.host.hostId)) return;
           primaryNow = this.#now();
           const winParsed = parsePrimaryStatsOutput(winRes.stdout, entry.delta, {
             now: primaryNow,
             latencyMs: winRes.latencyMs,
             responseLatencyMs: winRes.responseLatencyMs,
           });
-          if (winParsed.ok) {
+          if (winParsed.ok && winParsed.stats.osFamily === 'windows') {
             entry.useWindowsFallback = true;
             parsed = winParsed;
           }
@@ -489,7 +523,7 @@ export class MonitorEngine {
           }
         }
 
-        const stats = entry.cachedGpu
+        const stats = parsed.stats.osFamily === 'linux' && entry.cachedGpu
           ? {
               ...parsed.stats,
               ...entry.cachedGpu,
@@ -574,7 +608,8 @@ export class MonitorEngine {
 
       if (!this.#disposed && this.#running && entry.state.status !== 'unsupported') {
         const backoffFactor = entry.failures > 0 ? Math.min(6, 2 ** entry.failures) : 1;
-        const delayMs = this.#intervalSec * 1000 * backoffFactor;
+        const baseSec = getHostStatsIntervalSeconds(entry.host, entry.state, this.#intervalSec);
+        const delayMs = baseSec * 1000 * backoffFactor;
         this.#scheduleNext(entry, delayMs);
       }
     }
@@ -697,7 +732,10 @@ export class MonitorEngine {
   }> {
     const osFamily = this.#getOsFamily(host);
     const res = await this.#execBounded(host, buildServicesAndContainersCommand(osFamily), 12_000, 512 * 1024);
-    this.#assertExecSucceeded(res, 'Services & containers inspection');
+    if (osFamily === 'windows' && res.stdout.trim() === WINDOWS_SERVICES_DENIED) {
+      throw new WindowsAdminRequiredError();
+    }
+    this.#assertExecSucceeded(osFamily === 'windows' ? { ...res, stderr: '' } : res, 'Services & containers inspection');
     const parsed = parseServicesAndContainersOutput(res.stdout);
     // Wire failedServices and containerDown alert evaluation on active inspection.
     const violations = evaluateServiceAndContainerViolations(parsed.services, parsed.containers);
@@ -731,6 +769,13 @@ export class MonitorEngine {
   ): Promise<string> {
     const osFamily = this.#getOsFamily(host);
     const res = await this.#execBounded(host, buildSystemLogsCommand(source, lines, priority, osFamily), 12_000, 512 * 1024);
+    if (source === 'windows' || osFamily === 'windows') {
+      if (res.stdout.split(/\r?\n/).some((line) => line.trim() === WINDOWS_LOGS_DENIED)) {
+        throw new WindowsAdminRequiredError();
+      }
+      this.#assertExecSucceeded({ ...res, stderr: '' }, 'System log inspection');
+      return res.stdout || '(no log output)';
+    }
     return res.stdout || res.stderr || '(no log output)';
   }
 
@@ -738,6 +783,9 @@ export class MonitorEngine {
     const osFamily = this.#getOsFamily(host);
     const res = await this.#execBounded(host, buildPortsCommand(osFamily), 10_000, 512 * 1024);
     this.#assertExecSucceeded(res, 'Listening ports inspection');
+    if (osFamily === 'windows' && res.truncated) {
+      throw new Error('Windows listening ports output exceeded the host output limit');
+    }
     return parsePortsOutput(res.stdout);
   }
 
@@ -763,10 +811,11 @@ export class MonitorEngine {
     const startedAt = this.#now();
     const res = await this.#execBounded(host, cmd, 15_000, 128 * 1024);
     const at = this.#now();
+    const output = res.stdout || (osFamily === 'windows' && kind === 'ping' ? '' : res.stderr);
     return {
       kind,
       ...(target ? { target: target.trim() } : {}),
-      output: (res.stdout || res.stderr || '(no output)').trim(),
+      output: (output || '(no output)').trim(),
       ok: res.exitCode === 0 || (res.exitCode == null && Boolean(res.stdout.trim())),
       durationMs: Math.max(0, at - startedAt),
       at,

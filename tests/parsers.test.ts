@@ -18,7 +18,6 @@ import {
   buildServicesAndContainersCommand,
   buildSystemAuditCommand,
   buildSystemLogsCommand,
-  buildWindowsStatsCommand,
   DROPBEAR_MAX_COMMAND_BYTES,
 } from '../src/domain/collectors.js';
 import {
@@ -111,10 +110,6 @@ test('command builders reject shell injection and leading-dash option injection'
   assert.match(buildServiceActionCommand('nginx.service', 'reload'), /SYSTEMCTL_PAGER= systemctl --no-ask-password reload -- 'nginx\.service'/);
   assert.match(buildContainerLogsCommand('podman', 'web_api-1', 50), /podman logs --tail 50 --timestamps -- 'web_api-1'/);
   assert.equal(buildContainerActionCommand('docker', 'a1b2c3d4e5f6', 'restart'), "docker restart -- 'a1b2c3d4e5f6' 2>&1");
-  assert.match(buildWindowsStatsCommand(), /\$cpuStr=if\(\$null -ne \$cpu\)/);
-  assert.match(buildProcessesCommand(100, 'windows'), /Get-Process/);
-  assert.match(buildPortsCommand('windows'), /Get-NetTCPConnection/);
-  assert.match(buildServicesAndContainersCommand('windows'), /Get-Service/);
 });
 
 test('parsePrimaryStatsOutput computes Linux CPU/per-core/MemAvailable/net/disk-IO deltas accurately', () => {
@@ -192,7 +187,7 @@ test('parsePrimaryStatsOutput handles macOS (with CPUBREAK + MACIO), BSDs, and W
     assert.equal(obsdRes.stats.memUsed, 5192);
   }
 
-  // Windows with empty CPU (WMI $null) stays null instead of fake 0%
+  // Legacy Windows payloads can still have an empty CPU field.
   const winNullCpu =
     'OSFAM:windows|CPU:|CORES:8|MEMINFO:16384 6144 0 0 0 0|DISKS:C::82.4:256.0:32:NTFS|HOST:WIN-SRV01|OS:Windows Server 2022|KERNEL:10.0.20348|UPTIME:43200';
   const winRes = parsePrimaryStatsOutput(winNullCpu, {}, { now: 10_000 });
@@ -204,7 +199,42 @@ test('parsePrimaryStatsOutput handles macOS (with CPUBREAK + MACIO), BSDs, and W
   }
 });
 
-test('parseProcessesOutput parses standard ps, BusyBox ps, and Windows Get-Process', () => {
+test('parsePrimaryStatsOutput reads Windows memory in MiB and derives CPU and network rates on the next poll', () => {
+  const sample =
+    'OSFAM:windows|CPURAW:3366173125000 2535060625000|CORES:20|PERCORERAW:168309843750:99675937500,168308593750:95255000000|MEMINFO:32768 5120 0 4096 2048 1536|DISKS:C:120.5:476.3:25|NET:Ethernet:123456:654321|HOST:DESKTOP|OS:Windows 11 Pro|KERNEL:10.0.26100|UPTIME:86400';
+  const first = parsePrimaryStatsOutput(sample, {}, { now: 100_000 });
+  assert.ok(first.ok);
+  assert.equal(first.stats.osFamily, 'windows');
+  assert.equal(first.stats.osName, 'Windows 11 Pro');
+  assert.equal(first.stats.kernelRelease, '10.0.26100');
+  assert.equal(first.stats.hostname, 'DESKTOP');
+  assert.equal(first.stats.uptimeSeconds, 86400);
+  assert.equal(first.stats.cpu, null);
+  assert.equal(first.stats.cpuCores, 20);
+  assert.deepEqual(first.stats.cpuPerCore, []);
+  assert.equal(first.stats.memTotal, 32768);
+  assert.equal(first.stats.memUsed, 23552);
+  assert.equal(first.stats.memCached, 4096);
+  assert.equal(first.stats.swapTotal, 2048);
+  assert.equal(first.stats.swapUsed, 512);
+  assert.equal(first.stats.disks[0]?.total, 476.3);
+  assert.equal(first.stats.netInterfaces[0]?.name, 'Ethernet');
+  assert.equal(first.stats.networkReady, false);
+
+  const next = sample
+    .replace('3366173125000 2535060625000', '3368173125000 2536560625000')
+    .replace('168309843750:99675937500,168308593750:95255000000', '168409843750:99700937500,168408593750:95330000000')
+    .replace('Ethernet:123456:654321', 'Ethernet:133456:674321');
+  const second = parsePrimaryStatsOutput(next, first.nextDelta, { now: 110_000 });
+  assert.ok(second.ok);
+  assert.equal(second.stats.cpu, 25);
+  assert.equal(second.stats.cpuIdle, 75);
+  assert.deepEqual(second.stats.cpuPerCore, [75, 25]);
+  assert.equal(second.stats.netRxSpeed, 1000);
+  assert.equal(second.stats.netTxSpeed, 2000);
+});
+
+test('parseProcessesOutput parses standard ps and BusyBox ps', () => {
   const std = `
  1234 root      42.5  3.2 128000 Ssl  02:14:09 /usr/bin/dockerd -H fd://
   882 postgres  12.0 18.4 940120 Ss   3-01:22:10 postgres: writer process
@@ -220,12 +250,18 @@ test('parseProcessesOutput parses standard ps, BusyBox ps, and Windows Get-Proce
   assert.equal(bbRows[0].pid, 42);
   assert.equal(bbRows[0].rssKb, 12 * 1024);
   assert.equal(bbRows[1].command, '/bin/node server.js');
+});
 
-  const win = '__NC_PS_WIN__\n412\t-\t12.4\t4.5\t65536\tR\t-\tC:\\Program Files\\App\\app.exe\n';
+test('parseProcessesOutput preserves sampled Windows CPU percentages', () => {
+  const win = [
+    '__NC_PS_WIN__',
+    '100\t-\t100.0\t4.5\t65536\tR\t-\tbusy',
+    '412\t-\t12.4\t4.5\t65536\tR\t-\tC:\\Program Files\\App\\app.exe',
+    '413\t-\t0.0\t0.1\t4096\tR\t-\tnew-process',
+  ].join('\r\n');
   const winRows = parseProcessesOutput(win);
-  assert.equal(winRows.length, 1);
-  assert.equal(winRows[0].pid, 412);
-  assert.equal(winRows[0].command, 'C:\\Program Files\\App\\app.exe');
+  assert.deepEqual(winRows.map(({ pid, cpuPercent }) => [pid, cpuPercent]), [[100, 100], [412, 12.4], [413, 0]]);
+  assert.equal(winRows[1].command, 'C:\\Program Files\\App\\app.exe');
 });
 
 test('parseServicesAndContainersOutput parses systemd, launchd, OpenRC, BSD, Windows + container live stats', () => {
@@ -293,6 +329,37 @@ test('parsePortsOutput parses ss, Linux netstat UDP PID, BSD dot-port, lsof TCP+
   assert.equal(noSummary.ports.length, 1);
   assert.equal(noSummary.summary.available, false);
   assert.equal(noSummary.summary.total, 0);
+});
+
+test('parsePortsOutput maps Windows netstat -ano listeners, UDP endpoints, and all TCP states', () => {
+  const stdout = [
+    '__NC_PORT_PROCESSES__',
+    '824\tsshd',
+    '2480\tアプリ',
+    '__NC_NETSTAT_WIN__',
+    '',
+    'Active Connections',
+    '  Proto  Local Address          Foreign Address        State           PID',
+    '  TCP    0.0.0.0:22             0.0.0.0:0              LISTENING       824',
+    '  TCP    127.0.0.1:22           127.0.0.1:50402        ESTABLISHED     824',
+    '  TCP    127.0.0.1:22           127.0.0.1:50403        SYN_RECEIVED    824',
+    '  TCP    127.0.0.1:50404        127.0.0.1:22           TIME_WAIT       0',
+    '  TCP    127.0.0.1:58340        127.0.0.1:443          CLOSE_WAIT      2480',
+    '  TCP    127.0.0.1:58341        127.0.0.1:443          FIN_WAIT_2      2480',
+    '  TCP    [::]:443               [::]:0                 LISTENING       2480',
+    '  UDP    0.0.0.0:5353           *:*                                    2480',
+    '  UDP    [fe80::a%12]:546       *:*                                    3500',
+  ].join('\r\n');
+  const { ports, summary } = parsePortsOutput(stdout);
+  assert.deepEqual(ports, [
+    { protocol: 'tcp', state: 'LISTEN', localAddress: '0.0.0.0', port: 22, peerAddress: '*', process: 'sshd', pid: 824 },
+    { protocol: 'tcp', state: 'LISTEN', localAddress: '::', port: 443, peerAddress: '*', process: 'アプリ', pid: 2480 },
+    { protocol: 'udp', state: 'UNCONN', localAddress: '0.0.0.0', port: 5353, peerAddress: '*', process: 'アプリ', pid: 2480 },
+    { protocol: 'udp', state: 'UNCONN', localAddress: 'fe80::a%12', port: 546, peerAddress: '*', process: '', pid: 3500 },
+  ]);
+  assert.deepEqual(summary, {
+    total: 7, established: 1, listen: 2, synRecv: 1, timeWait: 1, closeWait: 1, other: 1, available: true,
+  });
 });
 
 test('parseSystemAuditOutput handles Wave 2 updates/timers/cron/SMART/ifaces and honest empty failedAuth', () => {

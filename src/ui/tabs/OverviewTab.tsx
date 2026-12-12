@@ -25,6 +25,7 @@ import type {
   MonitorRangeMinutes,
   OverviewWidgetKey,
 } from '../../domain/types';
+import { getHostStatsIntervalSeconds } from '../../services/monitorEngine';
 
 export interface OverviewTabProps {
   host: MonitorHostRef;
@@ -60,7 +61,7 @@ export function OverviewTab({
   const stats = state?.stats;
   const points = state?.points ?? [];
   const rangeMs = range * 60_000;
-  const intervalMs = interval * 1_000;
+  const intervalMs = getHostStatsIntervalSeconds(host, state, interval) * 1_000;
   const isProbe = state?.mode === 'probe' || host.protocol === 'rdp' || host.protocol === 'vnc';
   const show = (key: OverviewWidgetKey) => visibleWidgets.includes(key);
   const sessionUptimePct = computeSessionUptimePercent(state?.liveSamples, state?.totalSamples);

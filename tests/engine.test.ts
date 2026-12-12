@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MonitorEngine } from '../src/services/monitorEngine.js';
-import type { MonitorHostBridge } from '../src/services/hostBridge.js';
+import {
+  buildPingCommand,
+  buildPrimaryStatsCommand,
+  buildServicesAndContainersCommand,
+  buildSystemLogsCommand,
+  buildWindowsStatsCommand,
+} from '../src/domain/collectors.js';
+import { MonitorEngine, WindowsAdminRequiredError } from '../src/services/monitorEngine.js';
+import type { HostExecOptions, MonitorHostBridge } from '../src/services/hostBridge.js';
+
+const windowsStats = 'OSFAM:windows|CPURAW:1000 500|CORES:4|MEMINFO:8192 4096 0 0 0 0|DISKS:C::50.0:200.0:25:NTFS|HOST:WIN-01|OS:Windows Server 2022|KERNEL:10.0|UPTIME:1200';
 
 function createMockBridge(
   handler: (cmd: string) => { stdout: string; stderr?: string; exitCode?: number; latencyMs?: number },
@@ -186,7 +195,7 @@ test('MonitorEngine caps concurrent execs at 12 and handles Windows fallback', a
       inFlight -= 1;
       if (command.includes('powershell')) {
         return {
-          stdout: 'OSFAM:windows|CPU:28|CORES:4|MEMINFO:8192 4096 0 0 0 0|DISKS:C::50.0:200.0:25:NTFS|HOST:WIN-01|OS:Windows Server 2022|KERNEL:10.0|UPTIME:1200',
+          stdout: windowsStats,
           stderr: '',
           exitCode: 0,
           latencyMs: 12,
@@ -225,6 +234,150 @@ test('MonitorEngine caps concurrent execs at 12 and handles Windows fallback', a
     const snap = engine.getSnapshot();
     const liveCount = Object.values(snap.hosts).filter((h) => h.status === 'live' && h.stats?.osFamily === 'windows').length;
     assert.equal(liveCount, 20);
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('MonitorEngine skips the POSIX sampler for Windows hints and clamps only Windows poll delays', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls: HostExecOptions[] = [];
+  const bridge = createMockBridge((command) => ({
+    stdout: command === buildWindowsStatsCommand()
+      ? windowsStats
+      : command === buildPrimaryStatsCommand()
+        ? 'OSFAM:linux|CPURAW:1000 500|CORES:2|MEMINFO:4096 2048 0 0 0 0'
+        : 'DISKS:/:25:100:25',
+  }));
+  const exec = bridge.execHostCommand;
+  bridge.execHostCommand = (options) => {
+    calls.push(options);
+    return exec(options);
+  };
+  const engine = new MonitorEngine(bridge, { now: () => 10_000 });
+  const windows = { hostId: 'windows', label: 'Windows', os: 'Windows Server 2022' };
+  const linux = { hostId: 'linux', label: 'Linux', os: 'Linux' };
+  const poll = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const windowsCalls = () => calls.filter((call) => call.hostBindingToken === windows.hostId);
+  const linuxSamplerCalls = () => calls.filter((call) => (
+    call.hostBindingToken === linux.hostId && call.command === buildPrimaryStatsCommand()
+  ));
+  try {
+    engine.reconcileHosts([windows, linux], { running: true, interval: 1 });
+    await poll(0);
+    assert.deepEqual(windowsCalls().map(({ command, timeoutMs }) => [command, timeoutMs]), [
+      [buildWindowsStatsCommand(), 20_000],
+    ]);
+    assert.equal(engine.getSnapshot().hosts.windows?.status, 'live');
+    assert.equal(linuxSamplerCalls().length, 1);
+    assert.equal(linuxSamplerCalls()[0].timeoutMs, 10_000);
+
+    await poll(1_000);
+    assert.equal(windowsCalls().length, 1);
+    assert.equal(linuxSamplerCalls().length, 2);
+    await poll(8_999);
+    assert.equal(windowsCalls().length, 1);
+    await poll(1);
+    assert.equal(windowsCalls().length, 2);
+    assert.ok(windowsCalls().every(({ command }) => command === buildWindowsStatsCommand()));
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('MonitorEngine falls back on cmd and PowerShell command errors in stdout and remembers Windows', async () => {
+  const windowsCommand = buildWindowsStatsCommand();
+  const errors = new Map([
+    ['cmd', "'uname' is not recognized as an internal or external command, operable program or batch file."],
+    ['powershell', "CPU: : The term 'CPU:' is not recognized as the name of a cmdlet.\n|CORES:20|MEMINFO:8192 4096 0 0 0 0"],
+    ['empty', ''],
+  ]);
+  const calls: HostExecOptions[] = [];
+  const bridge = createMockBridge(() => ({ stdout: '' }));
+  bridge.execHostCommand = async (options) => {
+    calls.push(options);
+    const windows = options.command === windowsCommand;
+    return {
+      stdout: windows ? windowsStats : (errors.get(options.hostBindingToken) ?? ''),
+      stderr: '#< CLIXML',
+      exitCode: windows ? 0 : 1,
+      latencyMs: 15,
+      responseLatencyMs: 20,
+    };
+  };
+  const engine = new MonitorEngine(bridge);
+  const hosts = [...errors.keys()].map((hostId) => ({
+    hostId,
+    label: hostId,
+    os: hostId === 'empty' ? 'Unknown' : undefined,
+  }));
+  try {
+    engine.reconcileHosts(hosts, { running: false, interval: 1 });
+    for (let i = 0; i < 2; i += 1) {
+      engine.refreshAllNow();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    for (const { hostId } of hosts) {
+      assert.equal(engine.getSnapshot().hosts[hostId]?.stats?.osFamily, 'windows');
+      assert.deepEqual(calls.filter((call) => call.hostBindingToken === hostId).map(({ command, timeoutMs }) => [command, timeoutMs]), [
+        [buildPrimaryStatsCommand(), 10_000],
+        [windowsCommand, 20_000],
+        [windowsCommand, 20_000],
+      ]);
+    }
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('MonitorEngine surfaces Windows service and log denial markers only from stdout', async () => {
+  const serviceCommand = buildServicesAndContainersCommand('windows');
+  const logCommand = buildSystemLogsCommand('windows');
+  const host = { hostId: 'windows', label: 'Windows', os: 'Windows 11' };
+  const services = { stdout: '__NC_WINSVC_DENIED__\r\n', stderr: '#< CLIXML' };
+  const logs = { stdout: '__NC_WINLOG_DENIED__\r\n', stderr: '#< CLIXML' };
+  const engine = new MonitorEngine(createMockBridge((cmd) => {
+    if (cmd === serviceCommand) return services;
+    assert.equal(cmd, logCommand);
+    return logs;
+  }));
+  try {
+    await assert.rejects(engine.fetchServicesAndContainers(host), WindowsAdminRequiredError);
+    await assert.rejects(engine.fetchSystemLogs(host, 'windows'), WindowsAdminRequiredError);
+
+    services.stdout = '__NC_WINSVC__\r\nSpooler\tAutomatic\tRunning\tPrint Spooler';
+    services.stderr += '\r\n__NC_WINSVC_DENIED__';
+    const listing = await engine.fetchServicesAndContainers(host);
+    assert.equal(listing.services[0]?.unit, 'Spooler');
+
+    logs.stdout = '2026-12-12 12:55:00 [Warning] Provider: Example';
+    logs.stderr += '\r\n__NC_WINLOG_DENIED__';
+    assert.equal(await engine.fetchSystemLogs(host, 'windows'), logs.stdout);
+    logs.stdout = '';
+    assert.equal(await engine.fetchSystemLogs(host, 'windows'), '(no log output)');
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('MonitorEngine preserves localized Windows ping stdout and native failure status', async () => {
+  const target = '1.1.1.1';
+  const host = { hostId: 'windows', label: 'Windows', os: 'Windows 11' };
+  const ping = { stdout: '请求超时。\r\n', stderr: '#< CLIXML', exitCode: 1 };
+  const engine = new MonitorEngine(createMockBridge((cmd) => {
+    assert.equal(cmd, buildPingCommand(target, 'windows'));
+    return ping;
+  }));
+  try {
+    const result = await engine.runNetworkDiagnostic(host, 'ping', target);
+    assert.equal(result.output, '请求超时。');
+    assert.equal(result.ok, false);
+
+    ping.stdout = '';
+    assert.equal((await engine.runNetworkDiagnostic(host, 'ping', target)).output, '(no output)');
   } finally {
     engine.dispose();
   }

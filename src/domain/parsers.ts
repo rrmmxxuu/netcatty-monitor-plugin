@@ -922,6 +922,49 @@ function parseAddressPort(endpoint: string): { address: string; port: number | n
   return { address: clean, port: null };
 }
 
+function normalizeWindowsNetstat(lines: string[]): string[] {
+  const names = new Map<string, string>();
+  const counts = new Map<string, number>();
+  const tcpRows: string[] = [];
+  const udpRows: string[] = [];
+  let readingNetstat = false;
+
+  for (const line of lines) {
+    if (line.trim() === '__NC_NETSTAT_WIN__') {
+      readingNetstat = true;
+      continue;
+    }
+    if (!readingNetstat) {
+      const name = line.match(/^(\d+)\t([^\t]+)$/);
+      if (name) names.set(name[1], name[2]);
+      continue;
+    }
+
+    const match = line.trim().match(/^(TCP|UDP)\s+(\S+)\s+\S+\s+(?:(\S+)\s+)?(\d+)$/i);
+    if (!match) continue;
+    const [, transport, local, rawState, pid] = match;
+    const protocol = transport.toLowerCase();
+    const tcp = protocol === 'tcp';
+    if (tcp !== Boolean(rawState)) continue;
+    const tcpState = rawState?.toUpperCase();
+    const state = tcpState === 'LISTENING' ? 'LISTEN' : (tcpState ?? 'UNCONN');
+    if (tcp) counts.set(state, (counts.get(state) ?? 0) + 1);
+
+    const rows = tcp ? tcpRows : udpRows;
+    if ((tcp && state !== 'LISTEN') || rows.length >= (tcp ? 150 : 80)) continue;
+    const { address, port } = parseAddressPort(local);
+    if (port != null) rows.push([protocol, state, address, port, '*', names.get(pid) ?? '', pid].join('\t'));
+  }
+
+  return [
+    '__NC_PORTS_WIN__',
+    ...tcpRows,
+    ...udpRows,
+    '__NC_SOCKSUMMARY__',
+    ...Array.from(counts, ([state, count]) => `${state}:${count}`),
+  ];
+}
+
 export function parsePortsOutput(stdout: string): {
   ports: PortRow[];
   summary: SocketSummary;
@@ -939,7 +982,9 @@ export function parsePortsOutput(stdout: string): {
   };
   let section: 'ports' | 'portsWin' | 'summary' = 'ports';
 
-  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+  const lines = String(stdout || '').trimStart().split(/\r?\n/);
+  const rows = lines[0]?.trim() === '__NC_PORT_PROCESSES__' ? normalizeWindowsNetstat(lines) : lines;
+  for (const rawLine of rows) {
     const line = rawLine.trim();
     if (!line) continue;
     if (line === '__NC_PORTS__') { section = 'ports'; continue; }
@@ -955,7 +1000,7 @@ export function parsePortsOutput(stdout: string): {
       const upper = stateKey.toUpperCase();
       if (upper === 'ESTAB' || upper === 'ESTABLISHED') summary.established += count;
       else if (upper === 'LISTEN') summary.listen += count;
-      else if (upper === 'SYN-RECV' || upper === 'SYN_RECV' || upper === 'SYNRECEIVED') summary.synRecv += count;
+      else if (upper === 'SYN-RECV' || upper === 'SYN_RECV' || upper === 'SYNRECEIVED' || upper === 'SYN_RECEIVED') summary.synRecv += count;
       else if (upper === 'TIME-WAIT' || upper === 'TIME_WAIT' || upper === 'TIMEWAIT') summary.timeWait += count;
       else if (upper === 'CLOSE-WAIT' || upper === 'CLOSE_WAIT' || upper === 'CLOSEWAIT') summary.closeWait += count;
       else summary.other += count;

@@ -16,7 +16,7 @@ import type {
   SystemLogSource,
 } from '../../domain/types';
 import type { MonitorHostBridge } from '../../services/hostBridge';
-import type { MonitorEngine } from '../../services/monitorEngine';
+import { WindowsAdminRequiredError, type MonitorEngine } from '../../services/monitorEngine';
 
 export interface ServicesTabProps {
   host: MonitorHostRef;
@@ -34,6 +34,11 @@ type LogTarget =
   | { kind: 'service'; unit: string }
   | { kind: 'container'; runtime: 'docker' | 'podman'; id: string; name: string }
   | { kind: 'system'; source: SystemLogSource };
+
+function formatInspectionError(err: unknown, t: ServicesTabProps['t']): string {
+  if (err instanceof WindowsAdminRequiredError) return t('windowsAdminRequired');
+  return err instanceof Error ? err.message : String(err);
+}
 
 export default function ServicesTab({ host, osFamily, engine, bridge, t }: ServicesTabProps) {
   const [services, setServices] = useState<SystemdServiceRow[]>([]);
@@ -53,7 +58,7 @@ export default function ServicesTab({ host, osFamily, engine, bridge, t }: Servi
   const [logLines, setLogLines] = useState<50 | 120 | 500>(120);
   const [logPriority, setLogPriority] = useState<LogPriorityFilter>('warn');
   const [logKeyword, setLogKeyword] = useState('');
-  const [logText, setLogText] = useState('');
+  const [logOutput, setLogOutput] = useState({ text: '', isError: false });
   const [logLoading, setLogLoading] = useState(false);
 
   const [pendingOp, setPendingOp] = useState<PendingOp | null>(null);
@@ -74,11 +79,11 @@ export default function ServicesTab({ host, osFamily, engine, bridge, t }: Servi
       setServices(data.services);
       setContainers(data.containers);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatInspectionError(err, t));
     } finally {
       setLoading(false);
     }
-  }, [engine, host]);
+  }, [engine, host, t]);
 
   useEffect(() => {
     void load();
@@ -181,7 +186,7 @@ export default function ServicesTab({ host, osFamily, engine, bridge, t }: Servi
       setLogTarget(target);
       setLogPriority(priority);
       setLogLoading(true);
-      setLogText(t('logsLoading'));
+      setLogOutput({ text: t('logsLoading'), isError: false });
       try {
         const out =
           target.kind === 'service'
@@ -189,9 +194,9 @@ export default function ServicesTab({ host, osFamily, engine, bridge, t }: Servi
             : target.kind === 'container'
               ? await engine.fetchContainerLogs(host, target.runtime, target.id, lines)
               : await engine.fetchSystemLogs(host, target.source, lines, priority);
-        setLogText(out);
+        setLogOutput({ text: out, isError: false });
       } catch (err) {
-        setLogText(err instanceof Error ? err.message : String(err));
+        setLogOutput({ text: formatInspectionError(err, t), isError: true });
       } finally {
         setLogLoading(false);
       }
@@ -259,13 +264,14 @@ export default function ServicesTab({ host, osFamily, engine, bridge, t }: Servi
   }, [filteredContainers, selectedContainerKey]);
 
   const displayedLogText = useMemo(() => {
+    const { text, isError } = logOutput;
     const kw = logKeyword.trim().toLowerCase();
-    if (!kw || logLoading) return logText;
-    const matched = logText
+    if (!kw || logLoading || isError) return text;
+    const matched = text
       .split(/\r?\n/)
       .filter((line) => line.toLowerCase().includes(kw));
     return matched.length > 0 ? matched.join('\n') : `(no lines matching "${logKeyword.trim()}")`;
-  }, [logText, logKeyword, logLoading]);
+  }, [logOutput, logKeyword, logLoading]);
 
   const logTitle = useMemo(() => {
     if (!logTarget) return null;
