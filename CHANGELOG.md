@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.9
+
+- On Windows, any account can collect NVIDIA GPU utilization, VRAM, temperature, and power when `nvidia-smi` is
+  available. Administrator accounts can collect 3D utilization and GPU memory for other adapters through performance
+  counters. The counters provide no temperature or power. Verified on Intel UHD/HD and AMD Radeon integrated GPUs; discrete AMD cards are untested.
+- The Linux AMD fallback collects utilization, VRAM, temperature, and power from every supported AMD card.
+- GPU cards show utilization and VRAM history above per-core CPU usage. Thermal sensors have their own panel below.
+
+## 0.2.8
+
+- Windows hosts whose Netcatty OS tag is still the default "linux" now fall back to the Windows sampler when the
+  POSIX probe returns nothing (a PowerShell/pwsh DefaultShell reports its parse error only on stderr), instead of
+  failing with "Empty telemetry response".
+
+## 0.2.7
+
+- Windows OpenSSH hosts: stats, processes, services, ports, audit, logs, network tools and health checks now work
+  whatever the host's DefaultShell is (cmd, Windows PowerShell or pwsh): every Windows command runs through
+  `powershell.exe -EncodedCommand`, and the stats sampler is gzip-packed to stay under cmd's 8191-character limit.
+- Windows collectors no longer use CIM/WMI or performance counters, so standard (non-admin) accounts get CPU,
+  memory, disk, network, processes and ports; services and system logs show a clear "requires administrator" message.
+- Windows process list reports real CPU % (two snapshots ~500 ms apart) instead of cumulative CPU seconds.
+- Windows ping output is UTF-8 on CJK hosts; logged-in user logon times are parsed correctly.
+- Windows hosts poll at most every 10 s; hosts tagged as Windows skip the POSIX probe.
+
 ## 0.2.6
 
 ### SDK & Runtime Maintenance

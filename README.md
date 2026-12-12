@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/binaricat/netcatty-monitor-plugin/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/binaricat/netcatty-monitor-plugin/ci.yml?branch=main&style=flat-square&label=CI&color=10b981" alt="CI Status"></a>
-  <img src="https://img.shields.io/badge/version-v0.2.6-0ea5e9?style=flat-square" alt="Version v0.2.6">
+  <img src="https://img.shields.io/badge/version-v0.2.9-0ea5e9?style=flat-square" alt="Version v0.2.9">
   <img src="https://img.shields.io/badge/Netcatty%20Plugin-Host--Rendered-334155?style=flat-square" alt="Netcatty Host-Rendered Plugin">
   <img src="https://img.shields.io/badge/sandbox-browserOnly-10b981?style=flat-square" alt="Sandbox browserOnly">
   <img src="https://img.shields.io/badge/i18n-EN%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-475569?style=flat-square" alt="EN | 简体中文">
@@ -41,7 +41,7 @@
    ```text
    binaricat/netcatty-monitor-plugin
    ```
-2. Or download `netcatty-monitor-0.2.6.ncpkg` from the [latest GitHub Release](https://github.com/binaricat/netcatty-monitor-plugin/releases/latest) and import it via **Settings → Plugins → Manage → Import**.
+2. Or download `netcatty-monitor-0.2.9.ncpkg` from the [latest GitHub Release](https://github.com/binaricat/netcatty-monitor-plugin/releases/latest) and import it via **Settings → Plugins → Manage → Import**.
 
 ---
 
@@ -55,7 +55,7 @@
   - **Compare Mode**: Overlay **2–6 hosts** simultaneously across 5 synchronized `PluginMetricChart` panels (CPU, Memory, Network, Disk I/O, Latency) plus a sortable side-by-side KPI grid.
 - **Deep Multi-OS Telemetry**:
   - **Linux**: 1-decimal CPU breakdown (`user` / `system` / `iowait` / `steal` / `idle`), context switches/s, interrupts/s, runnable/blocked threads, color-coded Per-Core Heatmap; `MemAvailable` + Active/Slab memory + **Linux PSI** (`/proc/pressure/{cpu,memory,io}`); storage **Inodes** (`df -iP`), LVM/RAID/NVMe/VirtIO Read/Write **IOPS**, `%util`, Queue Depth, and system-mount grouping with >80% auto-expand alerts; network packet rates (`pps`), RX/TX errors & drops/s, **TCP Retransmits/s**; NVIDIA/AMD GPU stats & thermal sensors; Open FDs, active users, and multi-distro pending reboot detection.
-  - **macOS, FreeBSD / OpenBSD / NetBSD & Windows-OpenSSH**: Native telemetry parsers (`top`/`iostat`/`lsof`/`launchctl` on macOS, `swapinfo`/`service` on BSD, PowerShell WMI/CIM on Windows), plus **RDP / VNC TCP + banner reachability probes** via `vault.probeHost`.
+  - **macOS, FreeBSD / OpenBSD / NetBSD & Windows-OpenSSH** use native telemetry (`top`/`iostat`/`lsof`/`launchctl` on macOS, `swapinfo`/`service` on BSD, Win32 APIs on Windows), plus **RDP / VNC TCP + banner reachability probes** via `vault.probeHost`.
 - **Operational Workbench Tabs** (active-tab-only polling):
   - **Overview**: Symmetrical 2×2 multi-series charts, Session Uptime % & transfer counters, customizable widget visibility (`PluginPopover`, persisted per user), `1m / 5m / 15m / 30m / 1h` time windows, and one-click **JSON** & **Markdown** diagnostics export.
   - **Processes**: Top-5 CPU & Memory strip, state filter (`All` / `Running` / `Sleeping` / `Zombie`), Pause/Resume toggle, stable PID selection, and `ui.confirm`-gated `SIGHUP` / `SIGTERM` / `SIGKILL`.
@@ -64,6 +64,14 @@
   - **Custom Health Checks & Session SLA**: Per-host HTTP(S), TCP port, and Process/Service endpoint checks persisted in plugin storage alongside live Session Uptime %.
   - **Alerts, Silences & Panel Overrides**: Persisted alert timeline & acks, warning/critical thresholds (including Swap, IOwait, Inodes, `drops/sec`, Failed Services, Container Down) with hysteresis, `15m / 1h / 24h` Mute/Silence rules, per-panel threshold overrides, and live Netcatty Vault sidebar badge (`views.setBadge`).
 - **Full Bilingual UI (English & 简体中文)** — Adapts automatically to Netcatty's locale and Midnight Dark / Snow Light themes.
+
+### Windows OpenSSH support
+
+Windows 10 version 1809 and later, Windows 11, and Windows Server 2019, 2022, and 2025 are supported with Microsoft OpenSSH. The SSH `DefaultShell` can be `cmd.exe`, Windows PowerShell, or `pwsh`. The collector runs with a standard user account and requires PowerShell Full Language Mode.
+
+Windows 7, Windows 8.1, Windows Server 2016 and earlier, third-party SSH servers, WSL or Git Bash as the default shell, and configurations that restrict PowerShell through Constrained Language Mode, AppLocker, or JEA are outside the support scope. Windows polling has a 10-second minimum. Disk I/O, PSI, and load averages are unavailable on Windows.
+
+On Windows, NVIDIA GPU utilization, VRAM, temperature, and power are available to any account with `nvidia-smi`. For other adapters, including NVIDIA cards without `nvidia-smi`, administrator accounts can collect 3D utilization and GPU memory through performance counters. These counters provide no GPU temperature or power. Verified on Intel UHD/HD and AMD Radeon integrated GPUs; discrete AMD cards are untested.
 
 ---
 
@@ -92,7 +100,8 @@ npm run pack
 npm run validate
 ```
 
-The packaged plugin is written to `dist/netcatty-monitor-0.2.6.ncpkg` alongside `dist/SHA256SUMS`.
+The packaged plugin is written to `dist/netcatty-monitor-0.2.9.ncpkg` alongside `dist/SHA256SUMS`.
+After editing `src/domain/windows/stats.ps1`, run `npm run generate:windows-stats` to update the bundled sampler.
 
 ---
 

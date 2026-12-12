@@ -1,6 +1,15 @@
 import { DISK_IO_ASSIGNMENT, PARTITION_IO_ASSIGNMENT } from './disks';
 import { GPU_ASSIGNMENT, THERMAL_ASSIGNMENT } from './gpu';
 import type { LogPriorityFilter, MonitorOsFamily, SystemLogSource } from './types';
+import {
+  buildPowerShellCommand,
+  WINDOWS_LOGS_DENIED,
+  WINDOWS_OUTPUT_SETUP,
+  WINDOWS_SERVICES_DENIED,
+} from './windowsCommands';
+
+export { buildWindowsGpuCommand } from './gpu';
+export { buildWindowsGenericGpuCommand, buildWindowsStatsCommand } from './windowsCommands';
 
 export const DROPBEAR_MAX_COMMAND_BYTES = 8192;
 
@@ -146,30 +155,58 @@ export function buildGpuProbeCommand(): string {
   return `if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then ${GPU_ASSIGNMENT}; echo "GPU:$gpustat"; fi`;
 }
 
-export function buildWindowsStatsCommand(): string {
-  const ps = [
-    `$os=Get-CimInstance Win32_OperatingSystem`,
-    `$cs=Get-CimInstance Win32_ComputerSystem`,
-    `$cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average`,
-    `$cpuStr=if($null -ne $cpu){[string][math]::Round([double]$cpu,1)}else{''}`,
-    `$cores=[int]$cs.NumberOfLogicalProcessors`,
-    `$mt=[int]([math]::Round($os.TotalVisibleMemorySize/1024))`,
-    `$mf=[int]([math]::Round($os.FreePhysicalMemory/1024))`,
-    `$up=[int]((Get-Date)-$os.LastBootUpTime).TotalSeconds`,
-    `$disks=(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object { $t=[math]::Round($_.Size/1GB,4); $u=[math]::Round(($_.Size-$_.FreeSpace)/1GB,4); $p=if($_.Size -gt 0){[int][math]::Round(($_.Size-$_.FreeSpace)*100/$_.Size)}else{0}; "$($_.DeviceID):$($u):$($t):$($p):$($_.FileSystem)" }) -join ','`,
-    `Write-Output ("OSFAM:windows|CPU:{0}|CORES:{1}|MEMINFO:{2} {3} 0 0 0 0|DISKS:{4}|HOST:{5}|OS:{6}|KERNEL:{7}|UPTIME:{8}" -f $cpuStr,$cores,$mt,$mf,$disks,$env:COMPUTERNAME,$os.Caption,$os.Version,$up)`,
-  ].join('; ');
-  return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
-}
-
 export function buildWindowsProcessesCommand(limit = 150): string {
-  const safeLimit = Math.max(20, Math.min(300, Math.trunc(limit)));
-  const ps = [
-    `Write-Output '__NC_PS_WIN__'`,
-    `$tot=(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize`,
-    `Get-Process | Sort-Object -Property CPU -Descending | Select-Object -First ${safeLimit} | ForEach-Object { $rss=[int]($_.WorkingSet64/1024); $mp=if($tot -gt 0){[math]::Round($rss*100/$tot,1)}else{0}; $cpu=if($null -ne $_.CPU){[math]::Round($_.CPU,1)}else{0}; $cmd=if($_.Path){$_.Path}else{$_.ProcessName}; "{0}\`t{1}\`t{2}\`t{3}\`t{4}\`t{5}\`t{6}\`t{7}" -f $_.Id,'-', $cpu, $mp, $rss, 'R', '-', $cmd }`,
-  ].join('; ');
-  return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
+  const safeLimit = Number.isNaN(limit) ? 150 : Math.max(20, Math.min(300, Math.trunc(limit)));
+  return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}
+Add-Type -Namespace NC -Name Memory -ErrorAction Stop -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)]
+public struct PI {
+    public uint cb;
+    public UIntPtr CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable,
+        SystemCache, KernelTotal, KernelPaged, KernelNonpaged, PageSize;
+    public uint HandleCount, ProcessCount, ThreadCount;
+}
+[DllImport("psapi.dll")]
+public static extern bool GetPerformanceInfo(out PI p, uint cb);
+'@
+$p = New-Object NC.Memory+PI
+if (![NC.Memory]::GetPerformanceInfo([ref]$p, [Runtime.InteropServices.Marshal]::SizeOf($p))) {
+    throw 'Physical memory counters unavailable'
+}
+$total = [double][uint64]$p.PhysicalTotal * [uint64]$p.PageSize
+$culture = [Globalization.CultureInfo]::InvariantCulture
+$cores = [Environment]::ProcessorCount
+$first = @{}
+$clock = [Diagnostics.Stopwatch]::StartNew()
+foreach ($process in Get-Process) {
+    $cpuTime = $process.TotalProcessorTime
+    if ($null -ne $cpuTime) {
+        $first[$process.Id] = @{ CpuTime = $cpuTime; StartTime = $process.StartTime }
+    }
+}
+Start-Sleep -Milliseconds 500
+$wallSeconds = $clock.Elapsed.TotalSeconds
+$rows = foreach ($process in Get-Process) {
+    $cpuPercent = 0.0
+    $previous = $first[$process.Id]
+    if ($previous -and $null -ne $previous.StartTime -and $previous.StartTime -eq $process.StartTime) {
+        $cpuTime = $process.TotalProcessorTime
+        if ($null -ne $cpuTime) {
+            $deltaSeconds = ($cpuTime - $previous.CpuTime).TotalSeconds
+            $cpuPercent = [math]::Max(0.0, [math]::Min(100.0, $deltaSeconds / $wallSeconds / $cores * 100))
+        }
+    }
+    [pscustomobject]@{ Process = $process; CpuPercent = $cpuPercent }
+}
+Write-Output '__NC_PS_WIN__'
+$rows | Sort-Object CpuPercent -Descending | Select-Object -First ${safeLimit} | ForEach-Object {
+    $process = $_.Process
+    $rss = [long]($process.WorkingSet64 / 1KB)
+    $mem = [math]::Round($process.WorkingSet64 * 100 / $total, 1).ToString($culture)
+    $cpu = $_.CpuPercent.ToString('F1', $culture)
+    $cmd = if ($process.Path) { $process.Path } else { $process.ProcessName }
+    "{0}\`t-\`t{1}\`t{2}\`t{3}\`tR\`t-\`t{4}" -f $process.Id,$cpu,$mem,$rss,$cmd
+}`);
 }
 
 export function buildProcessesCommand(limit = 150, osFamily?: MonitorOsFamily): string {
@@ -182,11 +219,15 @@ export function buildProcessesCommand(limit = 150, osFamily?: MonitorOsFamily): 
 }
 
 export function buildWindowsServicesCommand(): string {
-  const ps = [
-    `Write-Output '__NC_WINSVC__'`,
-    `Get-Service | Select-Object -First 200 | ForEach-Object { "{0}\`t{1}\`t{2}\`t{3}" -f $_.Name,$_.StartType,$_.Status,$_.DisplayName }`,
-  ].join('; ');
-  return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
+  return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}
+try {
+    $services = Get-Service -ErrorAction Stop | Select-Object -First 200
+} catch [System.InvalidOperationException], [System.UnauthorizedAccessException] {
+    Write-Output '${WINDOWS_SERVICES_DENIED}'
+    return
+}
+Write-Output '__NC_WINSVC__'
+$services | ForEach-Object { "{0}\`t{1}\`t{2}\`t{3}" -f $_.Name,$_.StartType,$_.Status,$_.DisplayName }`);
 }
 
 export function buildServicesAndContainersCommand(osFamily?: MonitorOsFamily): string {
@@ -213,15 +254,13 @@ export function buildServicesAndContainersCommand(osFamily?: MonitorOsFamily): s
 }
 
 export function buildWindowsPortsCommand(): string {
-  const ps = [
-    `Write-Output '__NC_PORTS_WIN__'`,
-    `$procs=@{}; Get-Process | ForEach-Object { $procs[$_.Id]=$_.ProcessName }`,
-    `Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -First 150 | ForEach-Object { "{0}\`t{1}\`t{2}\`t{3}\`t{4}\`t{5}\`t{6}" -f 'tcp','LISTEN',$_.LocalAddress,$_.LocalPort,'*',($procs[$_.OwningProcess] -as [string]),$_.OwningProcess }`,
-    `Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Select-Object -First 80 | ForEach-Object { "{0}\`t{1}\`t{2}\`t{3}\`t{4}\`t{5}\`t{6}" -f 'udp','UNCONN',$_.LocalAddress,$_.LocalPort,'*',($procs[$_.OwningProcess] -as [string]),$_.OwningProcess }`,
-    `Write-Output '__NC_SOCKSUMMARY__'`,
-    `Get-NetTCPConnection -ErrorAction SilentlyContinue | Group-Object -Property State | ForEach-Object { "{0}:{1}" -f $_.Name.ToUpper(),$_.Count }`,
-  ].join('; ');
-  return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
+  return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}
+$rows = netstat.exe -ano
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Output '__NC_PORT_PROCESSES__'
+Get-Process | ForEach-Object { "{0}\`t{1}" -f $_.Id,$_.ProcessName }
+Write-Output '__NC_NETSTAT_WIN__'
+$rows`);
 }
 
 export function buildPortsCommand(osFamily?: MonitorOsFamily): string {
@@ -235,13 +274,33 @@ export function buildPortsCommand(osFamily?: MonitorOsFamily): string {
   ].join('; ');
 }
 
+const WINDOWS_INTERFACE_ADDRESSES = `[Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object {
+    $nic = $_
+    foreach ($ip in $nic.GetIPProperties().UnicastAddresses) {
+        [pscustomobject]@{
+            Name = $nic.Name
+            State = $nic.OperationalStatus.ToString().ToUpperInvariant()
+            Family = $ip.Address.AddressFamily
+            Address = $ip.Address.IPAddressToString
+            Prefix = $ip.PrefixLength
+        }
+    }
+}`;
+
 export function buildWindowsSystemAuditCommand(): string {
-  const ps = [
+  return buildPowerShellCommand([
+    `$userRows = quser.exe 2>$null | Select-Object -Skip 1`,
+    WINDOWS_OUTPUT_SETUP,
     `Write-Output '__NC_FD__'`,
     `Write-Output '__NC_REBOOT__'`,
     `$rb=(Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending') -or (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired'); if($rb){'1'}else{'0'}`,
     `Write-Output '__NC_WHO__'`,
-    `quser 2>$null | Select-Object -Skip 1`,
+    String.raw`$userRows | ForEach-Object {
+    if ($_ -match '^\s*>?\s*(?<user>\S+)(?:\s+(?<session>\S+))?\s+\d+\s+\S+\s+\S+\s+(?<since>\S+(?:\s+\S+){1,2})\s*$') {
+        $session = if ($Matches.session) { $Matches.session } else { '-' }
+        '{0} {1} {2}' -f $Matches.user,$session,$Matches.since
+    }
+}`,
     `Write-Output '__NC_LAST__'`,
     `Write-Output '__NC_FAILEDAUTH__'`,
     `Write-Output '__NC_UPDATES__'`,
@@ -249,9 +308,8 @@ export function buildWindowsSystemAuditCommand(): string {
     `Write-Output '__NC_CRON__'`,
     `Write-Output '__NC_SMART__'`,
     `Write-Output '__NC_IFACES__'`,
-    `Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { "{0}\`tUP\`t{1}/{2}" -f $_.InterfaceAlias,$_.IPAddress,$_.PrefixLength }`,
-  ].join('; ');
-  return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
+    `${WINDOWS_INTERFACE_ADDRESSES} | Where-Object { $_.Family -eq 'InterNetwork' } | ForEach-Object { "{0}\`t{1}\`t{2}/{3}" -f $_.Name,$_.State,$_.Address,$_.Prefix }`,
+  ].join('\n'));
 }
 
 /**
@@ -326,11 +384,25 @@ export function buildSystemLogsCommand(
   priority: LogPriorityFilter = 'warn',
   osFamily?: MonitorOsFamily,
 ): string {
-  const safeLines = Math.max(10, Math.min(500, Math.trunc(lines)));
+  const safeLines = Number.isNaN(lines) ? 120 : Math.max(10, Math.min(500, Math.trunc(lines)));
   if (source === 'windows' || osFamily === 'windows') {
-    const levelFilter = priority === 'err' ? ' -Level 1,2' : priority === 'warn' ? ' -Level 1,2,3' : '';
-    const ps = `Get-WinEvent -FilterHashtable @{LogName='System'${levelFilter ? (priority === 'err' ? ';Level=1,2' : ';Level=1,2,3') : ''}} -MaxEvents ${safeLines} -ErrorAction SilentlyContinue | ForEach-Object { "{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}: {3}" -f $_.TimeCreated,$_.LevelDisplayName,$_.ProviderName,($_.Message -replace '[\\r\\n]+',' ') }`;
-    return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
+    const levels = priority === 'err' ? ';Level=1,2' : priority === 'warn' ? ';Level=1,2,3' : '';
+    return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}
+try {
+    Get-WinEvent -FilterHashtable @{LogName='System'${levels}} -MaxEvents ${safeLines} -ErrorAction Stop | ForEach-Object { "{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}: {3}" -f $_.TimeCreated,$_.LevelDisplayName,$_.ProviderName,($_.Message -replace '[\\r\\n]+',' ') }
+} catch {
+    if ($_.Exception.GetBaseException() -is [System.UnauthorizedAccessException]) {
+        Write-Output '${WINDOWS_LOGS_DENIED}'
+    } elseif ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound,*') {
+        # FilterHashtable reports an unreadable log as "no matching events"; probe without a filter to tell them apart.
+        try { Get-WinEvent -LogName System -MaxEvents 1 -ErrorAction Stop | Out-Null } catch {
+            if ($_.Exception.GetBaseException() -is [System.UnauthorizedAccessException]) { Write-Output '${WINDOWS_LOGS_DENIED}' }
+        }
+        exit 0
+    } else {
+        throw
+    }
+}`);
   }
   if (source === 'dmesg') {
     return `LC_ALL=C dmesg -T 2>/dev/null | tail -n ${safeLines} || dmesg 2>/dev/null | tail -n ${safeLines}`;
@@ -390,7 +462,7 @@ export function buildProcessSignalCommand(
   signal: SafeProcessSignal,
   osFamily?: MonitorOsFamily,
 ): string {
-  if (!Number.isSafeInteger(pid) || pid <= 1) {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || (osFamily === 'windows' && pid > 0x7fffffff)) {
     throw new Error(`Refusing to signal invalid or init PID: ${pid}`);
   }
   if (!ALLOWED_SIGNALS.has(signal)) {
@@ -398,7 +470,7 @@ export function buildProcessSignalCommand(
   }
   if (osFamily === 'windows') {
     const force = signal === 'SIGKILL' ? ' -Force' : '';
-    return `powershell -NoProfile -NonInteractive -Command "Stop-Process -Id ${pid}${force} -ErrorAction Stop"`;
+    return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}\nStop-Process -Id ${pid}${force} -ErrorAction Stop`);
   }
   return `kill -s ${signal} ${pid}`;
 }
@@ -414,7 +486,10 @@ export function validateNetworkTarget(target: string): string {
 export function buildPingCommand(target: string, osFamily?: MonitorOsFamily): string {
   const safe = validateNetworkTarget(target);
   if (osFamily === 'windows') {
-    return `ping -n 4 ${safe}`;
+    return buildPowerShellCommand(`$lines = ping.exe -n 4 '${safe}'
+${WINDOWS_OUTPUT_SETUP}
+Write-Output $lines
+exit $LASTEXITCODE`);
   }
   return `if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then ping -c 4 -t 5 -- '${safe}' 2>&1; else ping -c 4 -W 3 -- '${safe}' 2>&1; fi`;
 }
@@ -422,14 +497,14 @@ export function buildPingCommand(target: string, osFamily?: MonitorOsFamily): st
 export function buildDnsLookupCommand(target: string, osFamily?: MonitorOsFamily): string {
   const safe = validateNetworkTarget(target);
   if (osFamily === 'windows') {
-    return `powershell -NoProfile -NonInteractive -Command "Resolve-DnsName -Name '${safe}' -ErrorAction Stop | Format-Table -AutoSize"`;
+    return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}\nResolve-DnsName -Name '${safe}' -ErrorAction Stop | Format-Table -AutoSize`);
   }
   return `if command -v dig >/dev/null 2>&1; then dig +noall +answer +stats '${safe}' 2>&1; elif command -v getent >/dev/null 2>&1; then getent hosts -- '${safe}' 2>&1; elif command -v nslookup >/dev/null 2>&1; then nslookup '${safe}' 2>&1; else host '${safe}' 2>&1; fi`;
 }
 
 export function buildInterfacesCommand(osFamily?: MonitorOsFamily): string {
   if (osFamily === 'windows') {
-    return `powershell -NoProfile -NonInteractive -Command "Get-NetIPAddress | Select-Object InterfaceAlias,AddressFamily,IPAddress,PrefixLength | Format-Table -AutoSize"`;
+    return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}\n${WINDOWS_INTERFACE_ADDRESSES} | Format-Table -AutoSize`);
   }
   return `if command -v ip >/dev/null 2>&1; then LC_ALL=C ip -br addr 2>&1; else LC_ALL=C ifconfig 2>&1; fi`;
 }

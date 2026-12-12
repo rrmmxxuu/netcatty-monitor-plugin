@@ -180,7 +180,7 @@ test('FleetOverview renders zero inline <svg>/<canvas>, theme-aware empty icon, 
   assert.match(emptyLight, /asset:assets\/plugin-icon-light\.png/);
 });
 
-test('OverviewTab renders 4 metric-chart widgets, SLA badge, per-core bars, disk grouping, GPU, and bilingual zh-CN labels', () => {
+test('OverviewTab renders 5 metric-chart widgets, SLA badge, per-core bars, disk grouping, GPU, and bilingual zh-CN labels', () => {
   const html = renderToStaticMarkup(
     <OverviewTab
       host={sampleHost}
@@ -194,7 +194,7 @@ test('OverviewTab renders 4 metric-chart widgets, SLA badge, per-core bars, disk
   );
   assert.doesNotMatch(html, /<svg\b|<canvas\b/i);
   const chartCount = (html.match(/data-plugin-widget="metric-chart"/g) ?? []).length;
-  assert.equal(chartCount, 4);
+  assert.equal(chartCount, 5);
   assert.match(html, /SLA 95\.0%/);
   assert.match(html, /NVIDIA L4/);
   assert.match(html, /x86_pkg_temp/);
@@ -513,4 +513,61 @@ test('OverviewTab renders PSI, Inodes, Open FDs, and honors visibleWidgets filte
   );
   assert.equal((filteredHtml.match(/data-plugin-widget="metric-chart"/g) ?? []).length, 2);
   assert.doesNotMatch(filteredHtml, /NVIDIA L4/);
+});
+
+test('OverviewTab places GPU metric cards directly above per-core CPU and keeps the thermals panel', () => {
+  const render = (
+    stats: NonNullable<HostRuntimeState['stats']>,
+    visibleWidgets: React.ComponentProps<typeof OverviewTab>['visibleWidgets'] = ['gpuThermals', 'perCore'],
+  ) => renderToStaticMarkup(
+    <OverviewTab
+      host={sampleHost}
+      state={{ ...sampleState, stats }}
+      interval={5}
+      range={15}
+      thresholds={DEFAULT_ALERT_THRESHOLDS}
+      visibleWidgets={visibleWidgets}
+      locale="en"
+      t={createTranslator('en')}
+    />,
+  );
+  const stats = sampleState.stats!;
+  const gpuTitle = 'GPU 0 · NVIDIA L4';
+  for (const osFamily of ['linux', 'windows'] as const) {
+    const html = render({ ...stats, osFamily });
+    const sections = Array.from(html.matchAll(/<section\b[\s\S]*?<\/section>/g), ([section]) => section);
+    const gpuPanel = sections.findIndex((section) => section.includes(`>${gpuTitle}</h3>`));
+    assert.ok(gpuPanel >= 0);
+    assert.match(html, /<div class="nm-chart-grid"><\/div><section class="nm-panel-card" style="margin-bottom:14px">/);
+    assert.match(sections[gpuPanel + 1], />Per-Core Utilization<\/h3>/);
+    assert.match(sections[gpuPanel], /nm-panel-card-head[\s\S]*NVIDIA L4[\s\S]*nm-panel-card-sub nm-mono[\s\S]*VRAM 4\.0 GiB \/ 24\.0 GiB \(17%\)[\s\S]*58°C[\s\S]*62\.5W/);
+    assert.match(sections[gpuPanel], /class="nm-kpi-value nm-mono">55\.0%<\/span>/);
+    assert.match(sections[gpuPanel], /data-plugin-widget="metric-chart"/);
+
+    const thermalPanel = sections.find((section) => section.includes('>Thermals</h3>'));
+    assert.ok(thermalPanel);
+    assert.match(thermalPanel, /x86_pkg_temp/);
+    assert.doesNotMatch(thermalPanel, /data-plugin-widget="metric-chart"/);
+  }
+
+  const intel = { index: 1, vendor: 'intel' as const, name: 'Intel UHD', utilization: 25, memoryUsed: 128, memoryTotal: 8192 };
+  const gpus = [...stats.gpus, intel];
+  for (const cards of [gpus, [...gpus, { ...intel, index: 2, name: 'Intel Arc' }]]) {
+    const html = render({ ...stats, osFamily: 'windows', gpus: cards });
+    const grid = /<div class="nm-chart-grid">((?:<section class="nm-panel-card">[\s\S]*?<\/section>)+)<\/div>(?=<section class="nm-panel-card" style="margin-bottom:14px">)/.exec(html);
+    assert.ok(grid);
+    const sections = Array.from(grid[1].matchAll(/<section\b[\s\S]*?<\/section>/g), ([section]) => section);
+    assert.equal(sections.length, cards.length);
+    for (const [index, section] of sections.entries()) {
+      assert.ok(section.includes(`>GPU ${index} · ${cards[index].name}</h3>`));
+      assert.match(section, /data-plugin-widget="metric-chart"/);
+    }
+    assert.ok(html.indexOf('>Per-Core Utilization</h3>') > html.indexOf(grid[0]));
+    assert.doesNotMatch(sections[1], /· Temp|· Power/);
+  }
+
+  const noGpus = render({ ...stats, gpus: [] });
+  assert.doesNotMatch(noGpus, /NVIDIA L4/);
+  assert.match(noGpus, />Thermals<\/h3>/);
+  assert.doesNotMatch(render(stats, ['perCore']), /NVIDIA L4|>Thermals<\/h3>/);
 });

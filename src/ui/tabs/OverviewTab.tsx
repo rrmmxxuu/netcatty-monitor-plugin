@@ -25,6 +25,7 @@ import type {
   MonitorRangeMinutes,
   OverviewWidgetKey,
 } from '../../domain/types';
+import { getHostStatsIntervalSeconds } from '../../services/monitorEngine';
 
 export interface OverviewTabProps {
   host: MonitorHostRef;
@@ -60,7 +61,7 @@ export function OverviewTab({
   const stats = state?.stats;
   const points = state?.points ?? [];
   const rangeMs = range * 60_000;
-  const intervalMs = interval * 1_000;
+  const intervalMs = getHostStatsIntervalSeconds(host, state, interval) * 1_000;
   const isProbe = state?.mode === 'probe' || host.protocol === 'rdp' || host.protocol === 'vnc';
   const show = (key: OverviewWidgetKey) => visibleWidgets.includes(key);
   const sessionUptimePct = computeSessionUptimePercent(state?.liveSamples, state?.totalSamples);
@@ -193,6 +194,64 @@ export function OverviewTab({
   );
 
   const hasCpuBreakdown = points.some((p) => p.cpuUser != null || p.cpuSystem != null);
+  const gpus = show('gpuThermals') ? stats?.gpus ?? [] : [];
+  const gpuCards = gpus.map((gpu) => {
+    const title = `${t('metricGpu')} ${gpu.index} · ${gpu.name}`;
+    const vramPct = formatMemoryPercent(gpu.memoryUsed, gpu.memoryTotal);
+    const history = points.map((point) => ({
+      at: point.at,
+      gpu: point.gpus?.find((card) => card.index === gpu.index && card.name === gpu.name),
+    }));
+    return (
+      <section key={gpu.index} className="nm-panel-card" style={gpus.length === 1 ? { marginBottom: 14 } : undefined}>
+        <div className="nm-panel-card-head">
+          <div>
+            <h3 className="nm-panel-card-title">{title}</h3>
+            <span className="nm-panel-card-sub nm-mono">
+              {t('gpuVram')} {formatMemoryMiB(gpu.memoryUsed)} / {formatMemoryMiB(gpu.memoryTotal)} ({formatPercent(vramPct, 0)})
+              {gpu.temperatureC != null ? ` · ${t('gpuTemp')} ${gpu.temperatureC}°C` : ''}
+              {gpu.powerWatts != null ? ` · ${t('gpuPower')} ${gpu.powerWatts.toFixed(1)}W` : ''}
+            </span>
+          </div>
+          <span className="nm-kpi-value nm-mono">{formatPercent(gpu.utilization, 1)}</span>
+        </div>
+        <PluginMetricChart
+          variant="line"
+          height={152}
+          rangeMs={rangeMs}
+          intervalMs={intervalMs}
+          endAt={now}
+          min={0}
+          max={100}
+          showGrid
+          showAxes
+          showLegend
+          interactive
+          ariaLabel={title}
+          thresholds={[
+            { value: thresholds.cpuWarning, tone: 'warning', label: `${thresholds.cpuWarning}%` },
+            { value: thresholds.cpuCritical, tone: 'critical', label: `${thresholds.cpuCritical}%` },
+          ]}
+          series={[
+            {
+              id: 'utilization',
+              label: t('metricGpu'),
+              color: 'emerald',
+              unit: '%',
+              points: history.map(({ at, gpu }) => ({ at, value: gpu?.util ?? null })),
+            },
+            {
+              id: 'vram',
+              label: t('gpuVram'),
+              color: 'sky',
+              unit: '%',
+              points: history.map(({ at, gpu }) => ({ at, value: gpu?.vram ?? null })),
+            },
+          ]}
+        />
+      </section>
+    );
+  });
 
   return (
     <div className="nm-content">
@@ -518,6 +577,12 @@ export function OverviewTab({
         )}
       </div>
 
+      {gpuCards.length > 1 ? (
+        <div className="nm-chart-grid">
+          {gpuCards}
+        </div>
+      ) : gpuCards}
+
       {/* Per-Core CPU Heatmap Matrix */}
       {show('perCore') && stats && stats.cpuPerCore.length > 0 && (
         <section className="nm-panel-card" style={{ marginBottom: 14 }}>
@@ -552,7 +617,7 @@ export function OverviewTab({
         </section>
       )}
 
-      {/* Disk Mounts + Inodes | System Security + GPU & Thermals */}
+      {/* Disk Mounts + Inodes | System Security + Thermals */}
       <div className="nm-two-col">
         {show('diskIoMounts') && (
           <section className="nm-panel-card">
@@ -712,75 +777,30 @@ export function OverviewTab({
             </section>
           )}
 
-          {show('gpuThermals') &&
-            ((stats?.gpus && stats.gpus.length > 0) || (stats?.thermals && stats.thermals.length > 0)) && (
-              <section className="nm-panel-card">
-                <h3 className="nm-panel-card-title">
-                  {stats?.gpus.length ? t('metricGpu') : t('metricThermals')}
-                </h3>
-                {stats?.gpus.map((gpu) => {
-                  const vramPct = formatMemoryPercent(gpu.memoryUsed, gpu.memoryTotal);
-                  return (
-                    <div key={gpu.index} className="nm-gpu-card">
-                      <div className="nm-disk-head">
-                        <span className="nm-disk-mount">
-                          GPU {gpu.index} · {gpu.name}
-                        </span>
-                        <span className="nm-mono">{formatPercent(gpu.utilization, 0)}</span>
-                      </div>
-                      <div className="nm-bar-track">
-                        <div
-                          className="nm-bar-fill nm-bar-violet"
-                          style={{ width: `${Math.max(0, Math.min(100, gpu.utilization ?? 0))}%` }}
-                        />
-                      </div>
-                      <div className="nm-disk-meta nm-mono">
-                        <span>
-                          {t('gpuVram')}: {formatMemoryMiB(gpu.memoryUsed)} / {formatMemoryMiB(gpu.memoryTotal)} ({formatPercent(vramPct, 0)})
-                        </span>
-                        {gpu.temperatureC != null && (
-                          <span>
-                            {t('gpuTemp')}: {gpu.temperatureC}°C
-                          </span>
-                        )}
-                        {gpu.powerWatts != null && (
-                          <span>
-                            {t('gpuPower')}: {gpu.powerWatts.toFixed(1)}W
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {stats?.thermals && stats.thermals.length > 0 && (
-                  <div>
-                    <div className="nm-meta-label" style={{ marginBottom: 6 }}>
-                      {t('metricThermals')}
-                    </div>
-                    <div className="nm-thermal-grid">
-                      {stats.thermals.map((sensor) => (
-                        <span key={sensor.id} className="nm-thermal-chip nm-mono">
-                          <span>{sensor.label}</span>
-                          <strong
-                            style={{
-                              color:
-                                sensor.temperatureC >= 85
-                                  ? 'var(--plugin-crit)'
-                                  : sensor.temperatureC >= 70
-                                    ? 'var(--plugin-warn)'
-                                    : 'var(--plugin-ok)',
-                            }}
-                          >
-                            {sensor.temperatureC.toFixed(1)}°C
-                          </strong>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </section>
-            )}
+          {show('gpuThermals') && stats && stats.thermals.length > 0 && (
+            <section className="nm-panel-card">
+              <h3 className="nm-panel-card-title">{t('metricThermals')}</h3>
+              <div className="nm-thermal-grid">
+                {stats.thermals.map((sensor) => (
+                  <span key={sensor.id} className="nm-thermal-chip nm-mono">
+                    <span>{sensor.label}</span>
+                    <strong
+                      style={{
+                        color:
+                          sensor.temperatureC >= 85
+                            ? 'var(--plugin-crit)'
+                            : sensor.temperatureC >= 70
+                              ? 'var(--plugin-warn)'
+                              : 'var(--plugin-ok)',
+                      }}
+                    >
+                      {sensor.temperatureC.toFixed(1)}°C
+                    </strong>
+                  </span>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       </div>
     </div>

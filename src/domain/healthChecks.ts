@@ -1,4 +1,5 @@
 import type { HealthCheckKind, HealthCheckResult, HostHealthCheck, MonitorOsFamily } from './types';
+import { buildPowerShellCommand, WINDOWS_OUTPUT_SETUP } from './windowsCommands';
 
 // Strict allowlists to prevent shell / PowerShell command injection on user-defined health checks.
 const SAFE_HTTP_URL = /^https?:\/\/[a-zA-Z0-9._:@\[\]-]+(?::[0-9]{1,5})?(?:\/[a-zA-Z0-9._~:/?#[\]@!$&()*+,;=%-]*)?$/;
@@ -57,15 +58,15 @@ export function buildHealthCheckCommand(check: HostHealthCheck, osFamily: Monito
   if (osFamily === 'windows') {
     if (check.kind === 'http') {
       const ps = `$sw=[System.Diagnostics.Stopwatch]::StartNew(); try { $r=Invoke-WebRequest -Uri '${target}' -UseBasicParsing -TimeoutSec 5 -Method Head; $sw.Stop(); Write-Output ("HTTP:" + [int]$r.StatusCode + ":" + [int]$sw.ElapsedMilliseconds) } catch { $sw.Stop(); $c=if($_.Exception.Response){[int]$_.Exception.Response.StatusCode}else{0}; Write-Output ("HTTP:" + $c + ":" + [int]$sw.ElapsedMilliseconds) }`;
-      return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
+      return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}\n${ps}`);
     }
     if (check.kind === 'tcp') {
       const port = Math.trunc(check.port ?? 80);
       const ps = `$sw=[System.Diagnostics.Stopwatch]::StartNew(); $c=New-Object System.Net.Sockets.TcpClient; try { $ar=$c.BeginConnect('${target}',${port},$null,$null); $ok=$ar.AsyncWaitHandle.WaitOne(4000,$false) -and $c.Connected; $sw.Stop(); Write-Output ("TCP:" + ($(if($ok){'OPEN'}else{'CLOSED'})) + ":" + [int]$sw.ElapsedMilliseconds) } catch { $sw.Stop(); Write-Output ("TCP:CLOSED:" + [int]$sw.ElapsedMilliseconds) } finally { $c.Close() }`;
-      return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
+      return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}\n${ps}`);
     }
     const ps = `$p=Get-Process -Name '${target}' -ErrorAction SilentlyContinue; if($p){ Write-Output ("PROC:UP:" + @($p).Count) } else { $s=Get-Service -Name '${target}' -ErrorAction SilentlyContinue; if($s -and $s.Status -eq 'Running'){ Write-Output 'PROC:UP:service' } else { Write-Output 'PROC:DOWN:0' } }`;
-    return `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`;
+    return buildPowerShellCommand(`${WINDOWS_OUTPUT_SETUP}\n${ps}`);
   }
 
   if (check.kind === 'http') {

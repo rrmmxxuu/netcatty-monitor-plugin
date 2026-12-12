@@ -30,7 +30,7 @@ import type {
   MonitorPanel,
   MonitorRangeMinutes,
 } from '../domain/types';
-import { isHostStateStale, isProbeProtocol } from '../services/monitorEngine';
+import { getHostStatsIntervalSeconds, isHostStateStale, isProbeProtocol, WINDOWS_MIN_POLL_INTERVAL_SEC } from '../services/monitorEngine';
 import { CompareView } from './CompareView';
 import { MonitorIcon } from './MonitorIcon';
 
@@ -157,7 +157,6 @@ export function FleetOverview({
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
 
   const rangeMs = panel.range * 60_000;
-  const intervalMs = panel.interval * 1_000;
   const emptyIconSrc = theme.toLowerCase().includes('light')
     ? 'asset:assets/plugin-icon-light.png'
     : 'asset:assets/plugin-icon-dark.png';
@@ -165,7 +164,8 @@ export function FleetOverview({
   const enriched = useMemo(() => {
     return hosts.map((host) => {
       const state = runtimeHosts[host.hostId];
-      const stale = isHostStateStale(state, panel.interval, now);
+      const intervalSec = getHostStatsIntervalSeconds(host, state, panel.interval);
+      const stale = isHostStateStale(state, intervalSec, now);
       const effectiveStatus = stale ? ('stale' as const) : (state?.status ?? 'idle');
       const { health } = evaluateHostHealth(state, thresholds);
       const memPct = formatMemoryPercent(state?.stats?.memUsed, state?.stats?.memTotal);
@@ -173,6 +173,7 @@ export function FleetOverview({
       return {
         host,
         state,
+        intervalSec,
         effectiveStatus,
         health,
         memPct,
@@ -181,6 +182,7 @@ export function FleetOverview({
       };
     });
   }, [hosts, runtimeHosts, panel.interval, thresholds, pinnedHostIds, now]);
+  const windowsIntervalClamped = enriched.some((item) => item.intervalSec > panel.interval);
 
   const kpis = useMemo(() => {
     let online = 0;
@@ -502,6 +504,11 @@ export function FleetOverview({
               </option>
             ))}
           </select>
+          {windowsIntervalClamped && (
+            <span className="nm-panel-card-sub">
+              {t('windowsPollMinimum').replace('{seconds}', String(WINDOWS_MIN_POLL_INTERVAL_SEC))}
+            </span>
+          )}
 
           <select
             className="nm-select"
@@ -802,6 +809,7 @@ export function FleetOverview({
             {filtered.map((item) => {
               const s = item.state?.stats;
               const points = item.state?.points ?? [];
+              const intervalMs = item.intervalSec * 1_000;
               const panelIdx = panel.hostIds.indexOf(item.host.hostId);
               const isProbe = item.state?.mode === 'probe' || isProbeProtocol(item.host.protocol);
               const cardClass =
