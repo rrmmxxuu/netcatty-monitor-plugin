@@ -294,6 +294,8 @@ test('MonitorEngine falls back on cmd and PowerShell command errors in stdout an
     ['cmd', "'uname' is not recognized as an internal or external command, operable program or batch file."],
     ['powershell', "CPU: : The term 'CPU:' is not recognized as the name of a cmdlet.\n|CORES:20|MEMINFO:8192 4096 0 0 0 0"],
     ['empty', ''],
+    // Netcatty tags new hosts "linux" by default; a pwsh DefaultShell prints its ParserError only on stderr.
+    ['linux-tagged-pwsh', ''],
   ]);
   const calls: HostExecOptions[] = [];
   const bridge = createMockBridge(() => ({ stdout: '' }));
@@ -312,7 +314,7 @@ test('MonitorEngine falls back on cmd and PowerShell command errors in stdout an
   const hosts = [...errors.keys()].map((hostId) => ({
     hostId,
     label: hostId,
-    os: hostId === 'empty' ? 'Unknown' : undefined,
+    os: hostId === 'empty' ? 'Unknown' : hostId === 'linux-tagged-pwsh' ? 'linux' : undefined,
   }));
   try {
     engine.reconcileHosts(hosts, { running: false, interval: 1 });

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.8
+
+- Windows hosts whose Netcatty OS tag is still the default "linux" now fall back to the Windows sampler when the
+  POSIX probe returns nothing (a PowerShell/pwsh DefaultShell reports its parse error only on stderr), instead of
+  failing with "Empty telemetry response".
+
 ## 0.2.7
 
 - Windows OpenSSH hosts: stats, processes, services, ports, audit, logs, network tools and health checks now work

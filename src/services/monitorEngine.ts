@@ -455,9 +455,10 @@ export class MonitorEngine {
       }
 
       // Fallback to Windows OpenSSH PowerShell probe if uname failed or reported non-POSIX Windows
-      const unknownOsHint = /^(?:unknown)?$/i.test(entry.host.os?.trim() ?? '');
+      // Netcatty defaults new hosts to os "linux", so an empty POSIX response (PowerShell/pwsh DefaultShell parse
+      // error, only on stderr) must trigger the Windows probe regardless of the host's OS hint.
       if (!windows && !parsed.ok && (
-        parsed.unsupported || /Unable to parse/i.test(parsed.error) || (unknownOsHint && !primary.stdout.trim())
+        parsed.unsupported || /Unable to parse/i.test(parsed.error) || !primary.stdout.trim()
       )) {
         try {
           const winRes = await this.#execBounded(entry.host, buildWindowsStatsCommand(), WINDOWS_STATS_TIMEOUT_MS, 128 * 1024);
