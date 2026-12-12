@@ -8,7 +8,8 @@ import {
   WINDOWS_SERVICES_DENIED,
 } from './windowsCommands';
 
-export { buildWindowsStatsCommand } from './windowsCommands';
+export { buildWindowsGpuCommand } from './gpu';
+export { buildWindowsGenericGpuCommand, buildWindowsStatsCommand } from './windowsCommands';
 
 export const DROPBEAR_MAX_COMMAND_BYTES = 8192;
 

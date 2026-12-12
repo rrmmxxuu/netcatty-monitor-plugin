@@ -155,6 +155,7 @@ export interface MonitorPoint {
   cpuSystem?: number | null;
   cpuIowait?: number | null;
   cpuSteal?: number | null;
+  gpus?: { index: number; name: string; util: number | null; vram: number | null }[] | null;
   memory: number | null;
   swap?: number | null;
   disk: number | null;

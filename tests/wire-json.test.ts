@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertJsonValue } from '@netcatty/plugin-contract';
 import type { JsonValue, PluginContext, VaultHostMetadata } from '@netcatty/plugin-sdk';
+import type { MonitorPoint } from '../src/domain/types.js';
 import { createMonitorHostBridge, toWireJson } from '../src/services/hostBridge.js';
 
 function hasUndefinedAnywhere(value: unknown): boolean {
@@ -107,6 +108,23 @@ test('catalog-like array of host objects with missing optional metadata survives
   }
 
   assert.deepEqual(JSON.parse(JSON.stringify(wire)), wire);
+});
+
+test('GPU history preserves metric gaps in JSON snapshots', () => {
+  const point: MonitorPoint = {
+    at: 1000, cpu: 30, memory: 50, disk: null, rx: null, tx: null, diskRead: null, diskWrite: null, latencyMs: 20,
+  };
+  const points: MonitorPoint[] = [
+    point,
+    { ...point, at: 2000, gpus: null },
+    { ...point, at: 3000, gpus: [
+      { index: 0, name: 'NVIDIA GeForce RTX 4080', util: 55, vram: 25 },
+      { index: 1, name: 'Intel(R) UHD Graphics 770', util: 0, vram: null },
+    ] },
+  ];
+  const wire = toWireJson({ runtime: { points } });
+  assert.doesNotThrow(() => assertJsonValue(wire));
+  assert.deepEqual(JSON.parse(JSON.stringify(wire)), { runtime: { points } });
 });
 
 test('selectHosts omits missing optional metadata and saveStorage sanitizes wire payload', async () => {

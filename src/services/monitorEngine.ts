@@ -22,13 +22,15 @@ import {
   buildServicesAndContainersCommand,
   buildSystemAuditCommand,
   buildSystemLogsCommand,
+  buildWindowsGenericGpuCommand,
+  buildWindowsGpuCommand,
   buildWindowsStatsCommand,
   type SafeContainerAction,
   type SafeProcessSignal,
   type SafeServiceAction,
 } from '../domain/collectors';
 import { formatMemoryPercent } from '../domain/formatting';
-import { parseGpuStats } from '../domain/gpu';
+import { buildWindowsGpuPayload, mergeWindowsGpuStats, parseGpuStats, type ParsedGpuStats } from '../domain/gpu';
 import { buildHealthCheckCommand, parseHealthCheckOutput } from '../domain/healthChecks';
 import {
   parsePortsOutput,
@@ -59,13 +61,15 @@ import type {
   SystemdServiceRow,
   SystemLogSource,
 } from '../domain/types';
-import { WINDOWS_LOGS_DENIED, WINDOWS_SERVICES_DENIED } from '../domain/windowsCommands';
+import { WINDOWS_GPU_DENIED, WINDOWS_LOGS_DENIED, WINDOWS_SERVICES_DENIED } from '../domain/windowsCommands';
 import type { MonitorHostBridge } from './hostBridge';
 
 const MAX_CONCURRENT_EXECS = 12;
 const HISTORY_WINDOW_MS = 60 * 60 * 1000;
 const HISTORY_MAX_POINTS = 1200;
 const GPU_CADENCE_MS = 15_000;
+const WINDOWS_GENERIC_GPU_CADENCE_MS = 30_000;
+const WINDOWS_GPU_NOT_FOUND = /\bnvidia-smi(?:\.exe)?['"]?\s+is not recognized as (?:the name of a cmdlet|an internal or external command)\b/i;
 const LINUX_DISK_CADENCE_MS = 15_000;
 const MIN_PROBE_INTERVAL_SEC = 5;
 export const WINDOWS_MIN_POLL_INTERVAL_SEC = 10;
@@ -112,16 +116,16 @@ interface HostInternal {
   failures: number;
   sampling: boolean;
   timer: ReturnType<typeof setTimeout> | null;
-  lastGpuProbeAt: number;
+  lastGpuProbeAt: number | null;
+  lastWindowsGenericGpuProbeAt: number | null;
   lastLinuxDiskProbeAt: number;
   cachedLinuxDiskStdout: string | undefined;
-  cachedGpu: {
-    gpu: number | null;
-    gpuName: string | null;
-    gpuMemUsed: number | null;
-    gpuMemTotal: number | null;
-    gpus: NonNullable<HostRuntimeState['stats']>['gpus'];
-  } | null;
+  cachedLinuxGpu: ParsedGpuStats | null;
+  cachedWindowsNvidiaGpu: ParsedGpuStats | null;
+  cachedWindowsGenericGpu: ParsedGpuStats | null;
+  windowsGpuUnavailable: boolean;
+  windowsGenericGpuDenied: boolean;
+  windowsGpuProbing: boolean;
   useWindowsFallback: boolean;
 }
 
@@ -275,6 +279,14 @@ export class MonitorEngine {
       const existing = this.#entries.get(host.hostId);
       if (existing) {
         existing.host = host;
+        if (existing.windowsGpuUnavailable) {
+          existing.windowsGpuUnavailable = false;
+          existing.lastGpuProbeAt = null;
+        }
+        if (existing.windowsGenericGpuDenied) {
+          existing.windowsGenericGpuDenied = false;
+          existing.lastWindowsGenericGpuProbeAt = null;
+        }
       } else {
         const mode: 'ssh' | 'probe' = isProbeProtocol(host.protocol) ? 'probe' : 'ssh';
         this.#entries.set(host.hostId, {
@@ -297,10 +309,16 @@ export class MonitorEngine {
           failures: 0,
           sampling: false,
           timer: null,
-          lastGpuProbeAt: 0,
+          lastGpuProbeAt: null,
+          lastWindowsGenericGpuProbeAt: null,
           lastLinuxDiskProbeAt: 0,
           cachedLinuxDiskStdout: undefined,
-          cachedGpu: null,
+          cachedLinuxGpu: null,
+          cachedWindowsNvidiaGpu: null,
+          cachedWindowsGenericGpu: null,
+          windowsGpuUnavailable: false,
+          windowsGenericGpuDenied: false,
+          windowsGpuProbing: false,
           useWindowsFallback: false,
         });
       }
@@ -335,6 +353,14 @@ export class MonitorEngine {
     entry.failures = 0;
     entry.useWindowsFallback = false;
     entry.lastLinuxDiskProbeAt = 0;
+    if (entry.windowsGpuUnavailable) {
+      entry.windowsGpuUnavailable = false;
+      entry.lastGpuProbeAt = null;
+    }
+    if (entry.windowsGenericGpuDenied) {
+      entry.windowsGenericGpuDenied = false;
+      entry.lastWindowsGenericGpuProbeAt = null;
+    }
     entry.state = { ...entry.state, status: 'queued', error: null };
     this.#emit();
     void this.#collectHost(entry);
@@ -418,6 +444,78 @@ export class MonitorEngine {
       });
     } finally {
       this.#releaseSlot();
+    }
+  }
+
+  #publishWindowsGpu(entry: HostInternal): void {
+    const stats = entry.state.stats;
+    if (this.#entries.get(entry.host.hostId) !== entry || stats?.osFamily !== 'windows') return;
+    const gpu = mergeWindowsGpuStats(entry.cachedWindowsNvidiaGpu, entry.cachedWindowsGenericGpu);
+    entry.state = { ...entry.state, stats: { ...stats, ...gpu } };
+    this.#emit();
+  }
+
+  async #collectWindowsNvidiaGpu(entry: HostInternal): Promise<void> {
+    try {
+      const { stdout, stderr, exitCode, truncated } = await this.#execBounded(entry.host, buildWindowsGpuCommand(), 4_000, 64 * 1024);
+      if (this.#entries.get(entry.host.hostId) !== entry || entry.state.stats?.osFamily !== 'windows') return;
+      const failed = exitCode != null && exitCode !== 0;
+      if (WINDOWS_GPU_NOT_FOUND.test(`${stdout}\n${stderr}`) || (failed && !stdout.trim())) {
+        entry.windowsGpuUnavailable = true;
+        entry.cachedWindowsNvidiaGpu = null;
+        this.#publishWindowsGpu(entry);
+      } else if (!failed && !truncated) {
+        const gpu = parseGpuStats(buildWindowsGpuPayload(stdout));
+        if (gpu.gpus.length) {
+          entry.cachedWindowsNvidiaGpu = gpu;
+          this.#publishWindowsGpu(entry);
+        }
+      }
+    } catch {
+      // Preserve the last good GPU sample on transient failures.
+    }
+  }
+
+  async #collectWindowsGenericGpu(entry: HostInternal): Promise<void> {
+    try {
+      const covered = entry.cachedWindowsNvidiaGpu?.gpus.map(({ name }) => name);
+      const command = buildWindowsGenericGpuCommand(covered);
+      const { stdout, exitCode, truncated } = await this.#execBounded(entry.host, command, 8_000, 64 * 1024);
+      if (this.#entries.get(entry.host.hostId) !== entry || entry.state.stats?.osFamily !== 'windows') return;
+      const payload = stdout.trim();
+      if (payload === WINDOWS_GPU_DENIED) {
+        entry.windowsGenericGpuDenied = true;
+        entry.cachedWindowsGenericGpu = null;
+        this.#publishWindowsGpu(entry);
+      } else if (!truncated && (exitCode == null || exitCode === 0)) {
+        const gpu = parseGpuStats(payload);
+        if (gpu.gpus.length || payload === 'GPU:') {
+          entry.cachedWindowsGenericGpu = gpu;
+          this.#publishWindowsGpu(entry);
+        }
+      }
+    } catch {
+      // Preserve the last good GPU sample on transient failures.
+    }
+  }
+
+  async #collectWindowsGpu(entry: HostInternal, primaryNow: number, nvidiaDue: boolean): Promise<void> {
+    if (this.#entries.get(entry.host.hostId) !== entry || entry.windowsGpuProbing) return;
+    entry.windowsGpuProbing = true;
+    try {
+      if (nvidiaDue && !entry.windowsGpuUnavailable) {
+        entry.lastGpuProbeAt = primaryNow;
+        await this.#collectWindowsNvidiaGpu(entry);
+      }
+      if (this.#entries.get(entry.host.hostId) !== entry || entry.state.stats?.osFamily !== 'windows') return;
+      const now = this.#now();
+      const last = entry.lastWindowsGenericGpuProbeAt;
+      if (!entry.windowsGenericGpuDenied && (last == null || now - last >= WINDOWS_GENERIC_GPU_CADENCE_MS)) {
+        entry.lastWindowsGenericGpuProbeAt = now;
+        await this.#collectWindowsGenericGpu(entry);
+      }
+    } finally {
+      entry.windowsGpuProbing = false;
     }
   }
 
@@ -513,23 +611,21 @@ export class MonitorEngine {
           }
         }
 
-        // Optional slower-cadence GPU probe on Linux
-        if (parsed.stats.osFamily === 'linux' && primaryNow - entry.lastGpuProbeAt >= GPU_CADENCE_MS) {
+        const gpuProbeDue = entry.lastGpuProbeAt == null || primaryNow - entry.lastGpuProbeAt >= GPU_CADENCE_MS;
+        if (parsed.stats.osFamily === 'linux' && gpuProbeDue) {
           entry.lastGpuProbeAt = primaryNow;
           try {
             const gpuRes = await this.#execBounded(entry.host, buildGpuProbeCommand(), 4_000, 64 * 1024);
-            entry.cachedGpu = parseGpuStats(gpuRes.stdout);
+            entry.cachedLinuxGpu = parseGpuStats(gpuRes.stdout);
           } catch {
             // Non-fatal
           }
         }
 
-        const stats = parsed.stats.osFamily === 'linux' && entry.cachedGpu
-          ? {
-              ...parsed.stats,
-              ...entry.cachedGpu,
-            }
-          : parsed.stats;
+        const gpu = parsed.stats.osFamily === 'windows' && (entry.cachedWindowsNvidiaGpu || entry.cachedWindowsGenericGpu)
+          ? mergeWindowsGpuStats(entry.cachedWindowsNvidiaGpu, entry.cachedWindowsGenericGpu)
+          : parsed.stats.osFamily === 'linux' ? entry.cachedLinuxGpu : null;
+        const stats = gpu ? { ...parsed.stats, ...gpu } : parsed.stats;
 
         const prevNetTs = entry.delta.prevNet?.timestamp ?? 0;
         const dtSec = prevNetTs > 0 && primaryNow > prevNetTs ? (primaryNow - prevNetTs) / 1000 : 0;
@@ -552,6 +648,12 @@ export class MonitorEngine {
           cpuSystem: stats.cpuSystem ?? null,
           cpuIowait: stats.cpuIowait ?? null,
           cpuSteal: stats.cpuSteal ?? null,
+          gpus: stats.gpus.length ? stats.gpus.map((card) => ({
+            index: card.index,
+            name: card.name,
+            util: card.utilization,
+            vram: formatMemoryPercent(card.memoryUsed, card.memoryTotal),
+          })) : null,
           memory: memPct == null ? null : Number(memPct.toFixed(1)),
           swap: swapPct == null ? null : Number(swapPct.toFixed(1)),
           disk: stats.diskPercent,
@@ -578,6 +680,9 @@ export class MonitorEngine {
           sessionRxBytes: (entry.state.sessionRxBytes ?? 0) + addRx,
           sessionTxBytes: (entry.state.sessionTxBytes ?? 0) + addTx,
         };
+        if (stats.osFamily === 'windows') {
+          void this.#collectWindowsGpu(entry, primaryNow, gpuProbeDue);
+        }
       }
     } catch (err) {
       if (this.#disposed || !this.#entries.has(entry.host.hostId)) return;

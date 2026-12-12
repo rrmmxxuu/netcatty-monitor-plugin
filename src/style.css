@@ -889,16 +889,7 @@
   white-space: nowrap;
 }
 
-/* GPU & Thermal */
-.nm-gpu-card {
-  padding: 9px 10px;
-  border-radius: 0;
-  background: var(--plugin-surface-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
+/* Thermal */
 .nm-thermal-grid {
   display: flex;
   flex-wrap: wrap;

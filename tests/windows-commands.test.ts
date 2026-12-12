@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   buildDnsLookupCommand,
   buildInterfacesCommand,
@@ -12,11 +14,14 @@ import {
   buildServicesAndContainersCommand,
   buildSystemAuditCommand,
   buildSystemLogsCommand,
+  buildWindowsGenericGpuCommand,
   buildWindowsStatsCommand,
 } from '../src/domain/collectors.js';
+import { parseGpuStats } from '../src/domain/gpu.js';
 import { buildHealthCheckCommand } from '../src/domain/healthChecks.js';
 import { parseSystemAuditOutput } from '../src/domain/parsers.js';
-import { buildPowerShellCommand, WINDOWS_MAX_COMMAND_CHARS } from '../src/domain/windowsCommands.js';
+import { buildPowerShellCommand, WINDOWS_GPU_DENIED, WINDOWS_MAX_COMMAND_CHARS } from '../src/domain/windowsCommands.js';
+import { WINDOWS_GPU_GZIP_BASE64 } from '../src/domain/windows/gpu.generated.js';
 import { WINDOWS_STATS_GZIP_BASE64 } from '../src/domain/windows/stats.generated.js';
 
 const commandPrefix = 'powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ';
@@ -57,6 +62,95 @@ test('the generated Windows sampler matches its source and fits in a cmd.exe com
   assert.match(script, /OSFAM:windows\|CPURAW:/);
   assert.doesNotMatch(script, /PROCS:|__NC_END__/);
   assert.doesNotMatch(script, restrictedCommands);
+});
+
+test('the generated Windows GPU probe matches its source and keeps the cmd.exe command bounded', async () => {
+  const generator = new URL('../scripts/generate-windows-stats.mjs', import.meta.url);
+  const { generateWindowsGpuModule } = await import(generator.href) as { generateWindowsGpuModule(): string };
+  const current = readFileSync(new URL('../src/domain/windows/gpu.generated.ts', import.meta.url), 'utf8');
+  assert.equal(generateWindowsGpuModule(), current, 'Run npm run generate:windows-stats after changing the GPU probe');
+
+  const command = buildWindowsGenericGpuCommand();
+  const covered = buildWindowsGenericGpuCommand(['NVIDIA GeForce RTX 4080']);
+  assert.ok(covered.length <= WINDOWS_MAX_COMMAND_CHARS);
+  assert.match(decodePowerShellCommand(covered), /^\$covered='NVIDIA GeForce RTX 4080';/);
+  assert.equal(buildWindowsGenericGpuCommand(["' ; Write-Output 'bad"]), command);
+  assert.equal(buildWindowsGenericGpuCommand(['NVIDIA '.repeat(1000)]), command);
+  assert.equal(/FromBase64String\('([^']+)'\)/.exec(decodePowerShellCommand(command))?.[1], WINDOWS_GPU_GZIP_BASE64);
+});
+
+test('the Windows GPU script builds its payload from D3DKMT and Get-Counter fixtures', async (t) => {
+  const shell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  const exec = promisify(execFile);
+  try {
+    await exec(shell, ['-NoProfile', '-NonInteractive', '-Command', 'exit 0']);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return t.skip('PowerShell is required to run the GPU probe fixture');
+  }
+
+  const rtx = 'luid_0x00000000_0x035bd7cb';
+  const intel = 'luid_0x00000000_0x00014dcb';
+  const virtual = 'luid_0x00000000_0x00001a1c';
+  const miB = 1_048_576;
+  const adapters = [
+    { Luid: rtx, Name: 'NVIDIA GeForce RTX 4080', NameStatus: 0, DedicatedBytes: 16384 * miB, SharedBytes: 32768 * miB },
+    { Luid: virtual, Name: '', NameStatus: -1073741772 },
+    { Luid: intel, Name: 'Intel(R) UHD Graphics 770', NameStatus: 0, DedicatedBytes: 0, SharedBytes: 32768 * miB },
+  ];
+  const engineSample = (luid: string, pid: number, cooked: number) => {
+    const instance = `pid_${pid}_${luid}_phys_0_eng_0_engtype_3D`;
+    return { InstanceName: instance, Path: `\\\\workstation\\gpu engine(${instance})\\utilization percentage`, CookedValue: cooked, Status: 0 };
+  };
+  const memorySample = (luid: string, kind: string, used: number) => {
+    const instance = `${luid}_phys_0`;
+    return { InstanceName: instance, Path: `\\\\workstation\\gpu adapter memory(${instance})\\${kind} usage`, CookedValue: used * miB, Status: 0 };
+  };
+  const samples = [
+    engineSample(rtx, 1234, 57.5),
+    engineSample(rtx, 2345, 43.5),
+    engineSample(intel, 1234, 24),
+    engineSample(virtual, 1234, 50),
+    memorySample(rtx, 'dedicated', 4096),
+    memorySample(rtx, 'shared', 128),
+    memorySample(intel, 'dedicated', 0),
+    memorySample(intel, 'shared', 256),
+  ];
+  const script = gunzipSync(Buffer.from(WINDOWS_GPU_GZIP_BASE64, 'base64')).toString('utf8');
+  const nativeRead = '$adapters = @([NC.GpuAdapters]::Read())';
+  assert.ok(script.includes(nativeRead));
+  const run = async (counterBody: string, coverage: string[] = []) => {
+    const stub = `$adapters = ConvertFrom-Json '${JSON.stringify(adapters)}'
+function Get-Counter {
+  [CmdletBinding()] param([string[]]$Counter)
+  if ($Counter.Count -ne 3) { throw 'Expected one call for three counter paths' }
+  ${counterBody}
+}`;
+    const wrapper = decodePowerShellCommand(buildWindowsGenericGpuCommand(coverage));
+    const fixtureBase64 = Buffer.from(wrapper.replace(
+      WINDOWS_GPU_GZIP_BASE64,
+      gzipSync(script.replace(nativeRead, stub)).toString('base64'),
+    ), 'utf16le').toString('base64');
+    const { stdout, stderr } = await exec(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', fixtureBase64]);
+    assert.equal(stderr, '');
+    return stdout.trim();
+  };
+  const payload = await run(`[pscustomobject]@{CounterSamples = (ConvertFrom-Json '${JSON.stringify(samples)}')}`, [adapters[0].Name!]);
+  assert.equal(payload, [
+    'GPU:62 4352 49152 NVIDIA GeForce RTX 4080',
+    '0\tNVIDIA GeForce RTX 4080\t100\t4096\t16384\tN/A\tN/A',
+    '1\tIntel(R) UHD Graphics 770\t24\t256\t32768\tN/A\tN/A',
+  ].join(' ;; '));
+  assert.deepEqual(parseGpuStats(payload).gpus[1], {
+    index: 1, name: adapters[2].Name, vendor: 'intel', utilization: 24, memoryUsed: 256, memoryTotal: 32768,
+    temperatureC: null, powerWatts: null,
+  });
+  assert.equal(await run("Write-Error -Message 'Denied' -Category PermissionDenied"), WINDOWS_GPU_DENIED);
+
+  // Two adapter names do not currently fit alongside the payload. Reuse the same test
+  // fixture with NVIDIA covering the first adapter and the second registry query failing.
+  adapters[2].NameStatus = -1073741772;
+  assert.equal(await run("throw 'Fully covered adapters must skip Get-Counter'", [adapters[0].Name!]), 'GPU:');
 });
 
 test('Windows operations use the encoded collector and avoid privileged inventory cmdlets', () => {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.9
+
+- On Windows, any account can collect NVIDIA GPU utilization, VRAM, temperature, and power when `nvidia-smi` is
+  available. Administrator accounts can collect 3D utilization and GPU memory for other adapters through performance
+  counters. The counters provide no temperature or power. Verified on Intel UHD/HD and AMD Radeon integrated GPUs; discrete AMD cards are untested.
+- The Linux AMD fallback collects utilization, VRAM, temperature, and power from every supported AMD card.
+- GPU cards show utilization and VRAM history above per-core CPU usage. Thermal sensors have their own panel below.
+
 ## 0.2.8
 
 - Windows hosts whose Netcatty OS tag is still the default "linux" now fall back to the Windows sampler when the

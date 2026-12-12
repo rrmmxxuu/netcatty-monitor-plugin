@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import {
   buildMonitorDiskListLayout,
   DISK_IO_ASSIGNMENT,
@@ -9,7 +14,8 @@ import {
   sortMonitorDisks,
   withPartitionIo,
 } from '../src/domain/disks.js';
-import { parseGpuStats, parseThermalSensors } from '../src/domain/gpu.js';
+import { buildGpuProbeCommand, buildWindowsGpuCommand, DROPBEAR_MAX_COMMAND_BYTES } from '../src/domain/collectors.js';
+import { buildWindowsGpuPayload, emptyGpuStats, mergeWindowsGpuStats, parseGpuStats, parseThermalSensors } from '../src/domain/gpu.js';
 import {
   formatCompactCount,
   formatDiskGiB,
@@ -94,6 +100,139 @@ test('GPU & thermal sensor parsing supports multi-GPU + temp + power + commas in
   assert.equal(thermals.length, 3);
   assert.equal(thermals[0].temperatureC, 61.2);
   assert.equal(thermals[2].label, 'nvme #2');
+});
+
+const amdPayload = [
+  'GPU:60 3072 24576 AMD Radeon RX 7800 XT',
+  '0\tAMD Radeon RX 7800 XT\t80\t2048\t16384\t63\t158.7',
+  '2\tAMD GPU 2\t40\t1024\t8192\t51\t71.2',
+].join(' ;; ');
+
+test('parseGpuStats reads both AMD cards from the fallback payload', () => {
+  assert.deepEqual(parseGpuStats(amdPayload), {
+    gpu: 60,
+    gpuName: 'AMD Radeon RX 7800 XT',
+    gpuMemUsed: 3072,
+    gpuMemTotal: 24576,
+    gpus: [
+      { index: 0, vendor: 'amd', name: 'AMD Radeon RX 7800 XT', utilization: 80, memoryUsed: 2048, memoryTotal: 16384, temperatureC: 63, powerWatts: 158.7 },
+      { index: 2, vendor: 'amd', name: 'AMD GPU 2', utilization: 40, memoryUsed: 1024, memoryTotal: 8192, temperatureC: 51, powerWatts: 71.2 },
+    ],
+  });
+});
+
+test('the Linux AMD probe reads fake sysfs cards, skips connectors, and prefers average power', { skip: process.platform !== 'linux' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'netcatty-amd-gpu-'));
+  try {
+    for (const [path, value] of Object.entries({
+      'card0/device/gpu_busy_percent': 80,
+      'card0/device/mem_info_vram_used': 2048 * 1_048_576,
+      'card0/device/mem_info_vram_total': 16384 * 1_048_576,
+      'card0/device/product_name': 'AMD Radeon RX 7800 XT',
+      'card0/device/hwmon/hwmon1/temp1_input': 63000,
+      'card0/device/hwmon/hwmon1/power1_input': 333333333,
+      'card0/device/hwmon/hwmon2/power1_average': 158690000,
+      'card0-DP-1/device/gpu_busy_percent': 100,
+      'card2/device/gpu_busy_percent': 40,
+      'card2/device/mem_info_vram_used': 1024 * 1_048_576,
+      'card2/device/mem_info_vram_total': 8192 * 1_048_576,
+      'card2/device/hwmon/hwmon3/temp1_input': 51000,
+      'card2/device/hwmon/hwmon3/power1_input': 71200000,
+    })) {
+      const file = join(root, path);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, `${value}\n`);
+    }
+    const command = buildGpuProbeCommand();
+    assert.ok(Buffer.byteLength(command) < DROPBEAR_MAX_COMMAND_BYTES);
+    const fakeSysfs = command.replace('/sys/class/drm/', `"${root}"/`);
+    const { stdout } = await promisify(execFile)('/bin/sh', ['-c', `timeout() { return 127; }\n${fakeSysfs}`], { encoding: 'utf8' });
+    assert.equal(stdout.trim(), amdPayload);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows GPU uses the bare NVIDIA query and converts both measured outputs to GPU payloads', () => {
+  assert.equal(
+    buildWindowsGpuCommand(),
+    'nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits',
+  );
+  const samples = [
+    {
+      csv: '0, NVIDIA GeForce RTX 5090 D v2, 1, 2191, 24455, 33, 13.57',
+      card: { name: 'NVIDIA GeForce RTX 5090 D v2', utilization: 1, memoryUsed: 2191, memoryTotal: 24455, temperatureC: 33, powerWatts: 13.6 },
+    },
+    {
+      csv: '0, NVIDIA GeForce RTX 4080, 40, 14693, 16376, 35.79, 106.53',
+      card: { name: 'NVIDIA GeForce RTX 4080', utilization: 40, memoryUsed: 14693, memoryTotal: 16376, temperatureC: 36, powerWatts: 106.5 },
+    },
+  ];
+  for (const { csv, card } of samples) {
+    const payload = buildWindowsGpuPayload(csv);
+    const summary = [card.utilization, card.memoryUsed, card.memoryTotal, card.name].join(' ');
+    const record = [0, card.name, card.utilization, card.memoryUsed, card.memoryTotal, card.temperatureC, card.powerWatts].join('\t');
+    assert.equal(payload, `GPU:${summary} ;; ${record}`);
+    assert.deepEqual(parseGpuStats(payload), {
+      gpu: card.utilization,
+      gpuName: card.name,
+      gpuMemUsed: card.memoryUsed,
+      gpuMemTotal: card.memoryTotal,
+      gpus: [{ index: 0, vendor: 'nvidia', ...card }],
+    });
+  }
+});
+
+test('Windows GPU averages utilization and sums memory across cards with comma-containing names', () => {
+  const payload = buildWindowsGpuPayload([
+    '0, "NVIDIA RTX 4090, Founders Edition", 70, 8192, 24576, 64, 285.25',
+    '1, NVIDIA RTX 4080, 39, 4096, 16376, 58, 190.20',
+    '',
+  ].join('\r\n'));
+  const parsed = parseGpuStats(payload);
+  assert.equal(parsed.gpu, 54);
+  assert.equal(parsed.gpuMemUsed, 12288);
+  assert.equal(parsed.gpuMemTotal, 40952);
+  assert.equal(parsed.gpuName, 'NVIDIA RTX 4090, Founders Edition');
+  assert.equal(parsed.gpus[0].powerWatts, 285.2);
+  assert.deepEqual(parsed.gpus.map(({ index, name, utilization }) => ({ index, name, utilization })), [
+    { index: 0, name: 'NVIDIA RTX 4090, Founders Edition', utilization: 70 },
+    { index: 1, name: 'NVIDIA RTX 4080', utilization: 39 },
+  ]);
+});
+
+test('Windows GPU handles unavailable values with Linux payload semantics', () => {
+  const partialCard = '1, NVIDIA L4, [N/A], [Not Supported], 24576, [N/A], [Not Supported]';
+  const payload = buildWindowsGpuPayload(`0, NVIDIA A100, 40, 4096, 40960, 36, 50.0\n${partialCard}`);
+  const parsed = parseGpuStats(payload);
+  assert.equal(parsed.gpu, 40);
+  assert.equal(parsed.gpuMemUsed, null);
+  assert.equal(parsed.gpuMemTotal, 65536);
+  assert.deepEqual(parsed.gpus[1], {
+    index: 1, name: 'NVIDIA L4', vendor: 'nvidia', utilization: null, memoryUsed: null, memoryTotal: 24576,
+    temperatureC: null, powerWatts: null,
+  });
+  assert.deepEqual(parseGpuStats(buildWindowsGpuPayload(partialCard)), emptyGpuStats());
+});
+
+test('Windows GPU merge keeps NVIDIA readings and matches duplicate names one adapter at a time', () => {
+  const nvidia = parseGpuStats(buildWindowsGpuPayload('3, NVIDIA GeForce RTX 4080, 40, 4096, 16384, 58, 62.5'));
+  const generic = parseGpuStats([
+    'GPU:36 5120 N/A Intel(R) UHD Graphics 770',
+    '0\tIntel(R) UHD Graphics 770\t20\t512\tN/A\tN/A\tN/A',
+    '1\tNVIDIA GeForce RTX 4080\t28\t4096\t16384\tN/A\tN/A',
+    '2\tNVIDIA GeForce RTX 4080\t60\t512\t16384\tN/A\tN/A',
+  ].join(' ;; '));
+  const merged = mergeWindowsGpuStats(nvidia, generic);
+  assert.equal(merged.gpu, 40);
+  assert.equal(merged.gpuName, 'NVIDIA GeForce RTX 4080');
+  assert.equal(merged.gpuMemUsed, 5120);
+  assert.equal(merged.gpuMemTotal, null);
+  assert.deepEqual(merged.gpus, [
+    { ...nvidia.gpus[0], index: 0 },
+    { ...generic.gpus[0], index: 1 },
+    generic.gpus[2],
+  ]);
 });
 
 test('formatting helpers escape Markdown pipes and build full diagnostic reports', () => {
