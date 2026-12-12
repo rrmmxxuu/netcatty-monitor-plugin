@@ -132,7 +132,8 @@ function Get-Counter {
       gzipSync(script.replace(nativeRead, stub)).toString('base64'),
     ), 'utf16le').toString('base64');
     const { stdout, stderr } = await exec(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', fixtureBase64]);
-    assert.equal(stderr, '');
+    // PowerShell may emit CLIXML progress records on stderr (e.g. module first-use); only error records count.
+    assert.doesNotMatch(stderr, /S="Error"|Exception/);
     return stdout.trim();
   };
   const payload = await run(`[pscustomobject]@{CounterSamples = (ConvertFrom-Json '${JSON.stringify(samples)}')}`, [adapters[0].Name!]);
