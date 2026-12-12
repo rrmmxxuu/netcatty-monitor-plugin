@@ -6,7 +6,7 @@ const AMD_GPU_FALLBACK = `{
   read_gpu_value() { if IFS= read -r gpu_value 2>/dev/null < "$1"; then printf '%s' "$gpu_value"; fi; }
   for card in /sys/class/drm/card[0-9]*; do
     idx=\${card##*/card}
-    case "$idx" in *[!0-9]*|'') continue;; esac
+    case "$idx" in (*[!0-9]*|'') continue;; esac
     device=$card/device
     [ -r "$device/gpu_busy_percent" ] || continue
     busy=$(read_gpu_value "$device/gpu_busy_percent")
