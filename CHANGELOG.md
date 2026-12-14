@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.10
+
+- The host detail view refreshes GPU utilization and VRAM at the poll interval (at least every 5 s) instead of every
+  15 s. Other hosts keep the 15 s cadence. On Windows this applies to `nvidia-smi`; Windows hosts poll at most every
+  10 s, and performance-counter GPUs stay at 30 s.
+
 ## 0.2.9
 
 - On Windows, any account can collect NVIDIA GPU utilization, VRAM, temperature, and power when `nvidia-smi` is

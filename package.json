@@ -1,6 +1,6 @@
 {
   "name": "netcatty-monitor",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "private": true,
   "license": "GPL-3.0-or-later",
   "type": "module",
@@ -13,7 +13,7 @@
     "generate:windows-stats": "node scripts/generate-windows-stats.mjs",
     "build": "node scripts/build.mjs",
     "pack": "npm run build && node scripts/pack.mjs",
-    "validate": "netcatty-plugin validate dist/netcatty-monitor-0.2.9.ncpkg"
+    "validate": "netcatty-plugin validate dist/netcatty-monitor-0.2.10.ncpkg"
   },
   "dependencies": {
     "@netcatty/plugin-contract": "file:vendor/netcatty-plugin-contract-0.1.0-internal.1.tgz",

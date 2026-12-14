@@ -683,6 +683,12 @@ export function MonitorWorkbench({ context, bridgeOverride }: MonitorWorkbenchPr
 
   const pinnedSet = useMemo(() => new Set(pinnedHostIds), [pinnedHostIds]);
   const focusedHost = focusedHostId ? activePanelHosts.find((h) => h.hostId === focusedHostId) ?? hostCatalog[focusedHostId] ?? null : null;
+
+  // The host whose detail view is on screen gets a faster GPU probe cadence than the rest of the fleet.
+  const detailHostId = !showGlobalAlerts && activePanel && focusedHost ? focusedHost.hostId : null;
+  useEffect(() => {
+    engine.setFocusedHost(detailHostId);
+  }, [engine, detailHostId]);
   const brandIconSrc =
     theme.toLowerCase().includes('light') ? 'asset:assets/plugin-icon-light.png' : 'asset:assets/plugin-icon-dark.png';
 

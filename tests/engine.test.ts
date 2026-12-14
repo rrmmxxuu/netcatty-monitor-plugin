@@ -801,3 +801,66 @@ test('MonitorEngine enforces alert hysteresis (including setThresholds) and hard
     engine.dispose();
   }
 });
+
+test('MonitorEngine probes GPU at the poll interval (floored at 5s) only for the focused host', async () => {
+  let clock = 2_000_000;
+  let cpuTick = 0;
+  const gpuExecs: Record<string, number> = {};
+  let currentHost = '';
+  const base = createMockBridge((cmd) => {
+    if (cmd.includes('OSFAM:linux')) {
+      cpuTick += 1;
+      return {
+        stdout: `OSFAM:linux|CPURAW:${1000 + cpuTick * 200} ${500 + cpuTick * 100} 4 0|CORES:4|PERCORERAW:250:125|MEMINFO:8192 2048 256 1024 1024 1024 2048 512 4096|NET:eth0:${cpuTick * 10000}:${cpuTick * 5000}|DISKIO:;|PARTITIONIO:|DISKMOUNTS:|THERMALS:|HOST:n|OS:Debian 12|KERNEL:6.1.0|UPTIME:5000|LOAD:0.1 0.1 0.1`,
+      };
+    }
+    if (cmd.includes('DISKS:$disks')) return { stdout: 'DISKS:/:40.0:100.0:40:fs=ext4:/dev/sda1' };
+    if (cmd === buildGpuProbeCommand()) {
+      gpuExecs[currentHost] = (gpuExecs[currentHost] ?? 0) + 1;
+      return { stdout: 'GPU:50 1024 16384 NVIDIA L4 ;; 0\tNVIDIA L4\t50\t1024\t16384\t50\t60.0' };
+    }
+    return { stdout: '' };
+  });
+  // Attribute each exec to its host via the binding token.
+  const bridge: MonitorHostBridge = {
+    ...base,
+    async execHostCommand(opts) {
+      currentHost = opts.hostBindingToken;
+      return base.execHostCommand(opts);
+    },
+  };
+
+  const engine = new MonitorEngine(bridge, { now: () => clock });
+  const a = { hostId: 'hb_a', hostBindingToken: 'hb_a', label: 'A' };
+  const b = { hostId: 'hb_b', hostBindingToken: 'hb_b', label: 'B' };
+
+  const sampleBoth = async () => {
+    engine.retryHost(a.hostId);
+    engine.retryHost(b.hostId);
+    await new Promise((r) => setTimeout(r, 40));
+  };
+
+  engine.reconcileHosts([a, b], { running: false, interval: 1 });
+  engine.setFocusedHost('hb_a');
+  await sampleBoth(); // first sample always probes GPU
+  assert.deepEqual(gpuExecs, { hb_a: 1, hb_b: 1 });
+
+  clock += 3_000; // below the 5s floor: neither host re-probes
+  await sampleBoth();
+  assert.deepEqual(gpuExecs, { hb_a: 1, hb_b: 1 });
+
+  clock += 3_000; // 6s since first probe: focused host re-probes, fleet host waits for 15s
+  await sampleBoth();
+  assert.deepEqual(gpuExecs, { hb_a: 2, hb_b: 1 });
+
+  engine.setFocusedHost(null); // leaving the detail view restores the 15s cadence
+  clock += 6_000;
+  await sampleBoth();
+  assert.deepEqual(gpuExecs, { hb_a: 2, hb_b: 1 });
+
+  clock += 4_000; // 16s since hb_b's first probe, 10s since hb_a's second
+  await sampleBoth();
+  assert.deepEqual(gpuExecs, { hb_a: 2, hb_b: 2 });
+
+  engine.dispose();
+});

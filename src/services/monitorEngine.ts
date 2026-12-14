@@ -68,6 +68,8 @@ const MAX_CONCURRENT_EXECS = 12;
 const HISTORY_WINDOW_MS = 60 * 60 * 1000;
 const HISTORY_MAX_POINTS = 1200;
 const GPU_CADENCE_MS = 15_000;
+/** Floor for the GPU probe cadence of the host whose detail view is open. */
+const FOCUSED_GPU_MIN_CADENCE_MS = 5_000;
 const WINDOWS_GENERIC_GPU_CADENCE_MS = 30_000;
 const WINDOWS_GPU_NOT_FOUND = /\bnvidia-smi(?:\.exe)?['"]?\s+is not recognized as (?:the name of a cmdlet|an internal or external command)\b/i;
 const LINUX_DISK_CADENCE_MS = 15_000;
@@ -150,6 +152,7 @@ export class MonitorEngine {
   #running = false;
   #disposed = false;
   #intervalSec: MonitorInterval = 5;
+  #focusedHostId: string | null = null;
   #thresholds: AlertThresholds = { ...DEFAULT_ALERT_THRESHOLDS };
   #alerts: AlertEvent[] = [];
   readonly #alertStreaks = new Map<string, number>();
@@ -253,6 +256,19 @@ export class MonitorEngine {
         }
       }
     }
+  }
+
+  /**
+   * Marks the host whose detail view is open (or null when none is). That host's nvidia-smi probe follows
+   * the poll interval (floored at 5s); every other host keeps the slower 15s fleet cadence.
+   */
+  setFocusedHost(hostId: string | null): void {
+    this.#focusedHostId = hostId;
+  }
+
+  #gpuCadenceMs(entry: HostInternal): number {
+    if (entry.host.hostId !== this.#focusedHostId) return GPU_CADENCE_MS;
+    return Math.min(GPU_CADENCE_MS, Math.max(this.#intervalSec * 1000, FOCUSED_GPU_MIN_CADENCE_MS));
   }
 
   reconcileHosts(hosts: readonly MonitorHostRef[], options: { running: boolean; interval: MonitorInterval }): void {
@@ -611,7 +627,8 @@ export class MonitorEngine {
           }
         }
 
-        const gpuProbeDue = entry.lastGpuProbeAt == null || primaryNow - entry.lastGpuProbeAt >= GPU_CADENCE_MS;
+        // 15s across the fleet, faster for the host whose detail view is open
+        const gpuProbeDue = entry.lastGpuProbeAt == null || primaryNow - entry.lastGpuProbeAt >= this.#gpuCadenceMs(entry);
         if (parsed.stats.osFamily === 'linux' && gpuProbeDue) {
           entry.lastGpuProbeAt = primaryNow;
           try {
